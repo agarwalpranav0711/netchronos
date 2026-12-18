@@ -9,3 +9,4 @@ Ideas discovered during the build go here and are **frozen out of `v0.1.0`** unt
 - Segment-level `ip -> RoaringBitmap<block_id>` inverted index (`v1.5`)
 - `AF_XDP` / `TPACKET_V3` direct ring / eBPF backends (`v0.2.0`)
 - Multi-host agent/collector topology
+

@@ -34,3 +34,4 @@ lto = "thin"
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
