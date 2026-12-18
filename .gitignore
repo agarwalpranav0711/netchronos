@@ -1,0 +1,35 @@
+# Rust build & fuzz artifacts
+/target/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+**/*.rs.bk
+
+# User & local network captures — NEVER commit real traffic!
+*.pcap
+*.pcapng
+*.cap
+*.nchr
+*.nchr.idx
+*.nchr.flt
+*.nchr.tmp
+captures/
+data/
+logs/
+
+# Anonymization keys & local runtime state
+*.key
+*.secret
+.netchronos/
+
+# Exceptions: deterministic synthetic RFC 5737 test fixtures only
+!testdata/synth_*.pcap
+!testdata/golden/*.tsv
+
+# Frontend & Python caches
+/web/node_modules/
+/web/dist/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

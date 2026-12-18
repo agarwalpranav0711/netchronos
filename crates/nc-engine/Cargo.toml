@@ -1,0 +1,18 @@
+[package]
+name = "nc-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+live-capture = ["dep:pcap"]
+
+[dependencies]
+nc-ring = { path = "../nc-ring" }
+nc-parse = { path = "../nc-parse" }
+pcap = { version = "2.5", optional = true }
+
+[lints]
+workspace = true
