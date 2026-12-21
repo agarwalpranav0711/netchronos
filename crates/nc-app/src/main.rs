@@ -44,8 +44,9 @@ fn run_replay(path: &str) -> Result<(), String> {
         hdr.network_raw,
         hdr.snaplen
     );
-    println!("packets_read: {}", counters.total_read);
-    println!("parsed:       {}", counters.parsed_ok);
+    println!("packets_read:  {}", counters.total_read);
+    println!("parsed:        {}", counters.parsed_ok);
+    println!("clock_clamped: {}", reader.clock_clamped());
     println!("ignored:      {}", counters.ignored_total());
     for (idx, count) in counters.ignored.iter().enumerate() {
         if *count > 0 {

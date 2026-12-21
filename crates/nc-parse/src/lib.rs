@@ -438,9 +438,7 @@ fn parse_ipv4_and_l4(
         raw_total_len
     };
 
-    // Strip any trailing L2 Ethernet padding beyond the end of the IPv4 packet.
-    cursor.clamp_remaining(ip_wire_len - 20);
-
+    // Skip IPv4 options first, then clamp remaining slice to wire IP payload length (strips L2 padding).
     let ip_opts_len = ip_hdr_len - 20;
     if ip_opts_len > 0 {
         if cursor.remaining() < ip_opts_len {
@@ -450,6 +448,9 @@ fn parse_ipv4_and_l4(
             return ParseOutcome::Truncated(TruncatedAt::Ipv4Header);
         }
     }
+
+    let ip_wire_payload_len = ip_wire_len - ip_hdr_len;
+    cursor.clamp_remaining(ip_wire_payload_len);
 
     let flags_frag = u16::from_be_bytes([hdr[6], hdr[7]]);
     let ip_flags = (flags_frag >> 13) as u8;
@@ -464,7 +465,6 @@ fn parse_ipv4_and_l4(
         meta_flags |= meta_flags::IS_FRAGMENT;
     }
 
-    let ip_wire_payload_len = ip_wire_len - ip_hdr_len;
     if frag_off_8 > 0 {
         meta_flags |= meta_flags::NON_FIRST_FRAG;
         return ParseOutcome::Parsed(PacketMeta {
