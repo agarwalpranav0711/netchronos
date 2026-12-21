@@ -1,0 +1,30 @@
+# Ethernet EtherTypes (big-endian)
+eth_ipv4="\x08\x00"
+eth_arp="\x08\x06"
+eth_vlan="\x81\x00"
+eth_qinq="\x88\xA8"
+eth_ipv6="\x86\xDD"
+
+# IPv4 version/IHL & protocols
+ip_v4_ihl5="\x45"
+ip_v4_ihl15="\x4F"
+ip_v4_bad_ihl="\x40"
+ip_mf_flag="\x20\x00"
+proto_icmp="\x01"
+proto_tcp="\x06"
+proto_udp="\x11"
+
+# TCP data offset & flags
+tcp_doff5="\x50"
+tcp_doff15="\xF0"
+tcp_bad_doff="\x30"
+port_dns="\x00\x35"
+
+# DNS compression pointers & labels
+dns_ptr_hdr="\xC0\x0C"
+dns_ptr_zero="\xC0\x00"
+dns_ptr_max="\xFF\xFF"
+dns_ext_label="\x41"
+dns_res_label="\x80"
+dns_root="\x00"
+

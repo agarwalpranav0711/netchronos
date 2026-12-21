@@ -6,9 +6,11 @@
 #![deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 
 pub mod cursor;
+pub mod dns;
 
 use core::mem::size_of;
 use cursor::{CursorShort, PacketCursor};
+pub use dns::{DnsMeta, DnsNameError, DnsParseResult, decode_dns_name, parse_dns_message};
 
 /// Maximum bytes captured per packet slot payload (`256 - 16 = 240` bytes).
 pub const DEFAULT_SNAPLEN: usize = 240;
@@ -149,10 +151,18 @@ pub enum ParseError {
     BadUdpLen = 8,
     UdpLenExceedsIpPayload = 9,
     MalformedTcpOption = 10,
+    DnsHeaderTooShort = 11,
+    DnsBadLabelType = 12,
+    DnsPointerOutOfBounds = 13,
+    DnsPointerForwardOrSelf = 14,
+    DnsPointerLoop = 15,
+    DnsNameTooLong = 16,
+    DnsTruncatedMalformed = 17,
+    DnsPointerIntoHeader = 18,
 }
 
 impl ParseError {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 19;
     pub const NAMES: [&'static str; Self::COUNT] = [
         "wire_too_short_link",
         "vlan_depth_exceeded",
@@ -165,6 +175,14 @@ impl ParseError {
         "bad_udp_len",
         "udp_len_exceeds_ip_payload",
         "malformed_tcp_option",
+        "dns_header_too_short",
+        "dns_bad_label_type",
+        "dns_pointer_out_of_bounds",
+        "dns_pointer_forward_or_self",
+        "dns_pointer_loop",
+        "dns_name_too_long",
+        "dns_truncated_malformed",
+        "dns_pointer_into_header",
     ];
 }
 
@@ -222,6 +240,19 @@ pub fn parse_packet(
     link_type: LinkType,
     cap_buf: &[u8],
 ) -> ParseOutcome {
+    let mut ignored_dns = None;
+    parse_packet_with_dns(ts_us, wire_len, link_type, cap_buf, &mut ignored_dns)
+}
+
+/// Parses a single captured frame and writes optional UDP/53 `DnsMeta` out-of-band.
+pub fn parse_packet_with_dns(
+    ts_us: u64,
+    wire_len: u32,
+    link_type: LinkType,
+    cap_buf: &[u8],
+    dns_out: &mut Option<DnsMeta>,
+) -> ParseOutcome {
+    *dns_out = None;
     let mut cursor = PacketCursor::new(cap_buf);
     let wire_len_usize = wire_len as usize;
     let cap_len_u16 = cap_buf.len().min(u16::MAX as usize) as u16;
@@ -259,6 +290,7 @@ pub fn parse_packet(
         cap_len_u16,
         vlan_id,
         meta_flags,
+        dns_out,
     )
 }
 
@@ -395,6 +427,7 @@ fn parse_ipv4_and_l4(
     cap_len_u16: u16,
     vlan_id: u16,
     mut meta_flags: u8,
+    dns_out: &mut Option<DnsMeta>,
 ) -> ParseOutcome {
     if let Err(short) = cursor.check_wire_vs_cap(20, wire_len_usize) {
         return match short {
@@ -515,6 +548,7 @@ fn parse_ipv4_and_l4(
             ttl,
             ip_flags,
             meta_flags,
+            dns_out,
         ),
         _ => ParseOutcome::Ignored(IgnoredProto::OtherIpv4Proto),
     }
@@ -569,10 +603,7 @@ fn parse_tcp(
         }
     }
 
-    if src_port == 53 || dst_port == 53 {
-        meta_flags |= meta_flags::IS_DNS;
-    }
-
+    // Skip DNS parsing on TCP/53 in v1 (no stream reassembly; never error on continuations).
     let payload_len = (ip_wire_payload_len - tcp_hdr_len) as u32;
     ParseOutcome::Parsed(PacketMeta {
         ts_us,
@@ -632,6 +663,7 @@ fn parse_udp(
     ttl: u8,
     ip_flags: u8,
     mut meta_flags: u8,
+    dns_out: &mut Option<DnsMeta>,
 ) -> ParseOutcome {
     if ip_wire_payload_len < 8 {
         return ParseOutcome::Malformed(ParseError::UdpLenExceedsIpPayload);
@@ -650,14 +682,32 @@ fn parse_udp(
         return ParseOutcome::Malformed(ParseError::UdpLenExceedsIpPayload);
     }
 
+    let dns_wire_len = udp_len - 8;
+    let mut dns_rcode = 0u8;
     if src_port == 53 || dst_port == 53 {
-        meta_flags |= meta_flags::IS_DNS;
+        cursor.clamp_remaining(dns_wire_len);
+        match dns::parse_dns_message(cursor.as_slice(), dns_wire_len) {
+            DnsParseResult::Parsed(dns_meta) => {
+                meta_flags |= meta_flags::IS_DNS;
+                dns_rcode = dns_meta.rcode;
+                if dns_meta.qr && dns_meta.rcode != 0 {
+                    meta_flags |= meta_flags::DNS_ERR;
+                }
+                *dns_out = Some(dns_meta);
+            }
+            DnsParseResult::Truncated => {
+                return ParseOutcome::Truncated(TruncatedAt::DnsHeaderOrName);
+            }
+            DnsParseResult::Malformed(err) => {
+                return ParseOutcome::Malformed(err);
+            }
+        }
     }
 
     ParseOutcome::Parsed(PacketMeta {
         ts_us,
         wire_len,
-        payload_len: (udp_len - 8) as u32,
+        payload_len: dns_wire_len as u32,
         src_ip,
         dst_ip,
         seq: 0,
@@ -671,7 +721,7 @@ fn parse_udp(
         tcp_flags: 0,
         ttl,
         meta_flags,
-        dns_rcode: 0,
+        dns_rcode,
         ip_flags,
     })
 }

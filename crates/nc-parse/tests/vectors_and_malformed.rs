@@ -2,8 +2,9 @@
 //! multi-DLT link dispatch, BIG TCP rule, and proptest fuzz safety.
 
 use nc_parse::{
-    IgnoredProto, LinkType, ParseCounters, ParseError, ParseOutcome, TruncatedAt, meta_flags,
-    parse_packet,
+    DnsMeta, DnsParseResult, IgnoredProto, LinkType, ParseCounters, ParseError, ParseOutcome,
+    TruncatedAt, decode_dns_name, meta_flags, parse_dns_message, parse_packet,
+    parse_packet_with_dns,
 };
 use proptest::prelude::*;
 
@@ -40,6 +41,14 @@ const VEC_MALFORMED_TCP_OPT_ZERO_LEN: [u8; 58] = [
     0x00, 0x2c, 0x1c, 0x46, 0x40, 0x00, 0x40, 0x06, 0x26, 0x9f, 0xc0, 0xa8, 0x01, 0x64, 0x5d, 0xb8,
     0xd8, 0x22, 0xd4, 0x31, 0x01, 0xbb, 0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00, 0x60, 0x02,
     0xfa, 0xf0, 0x91, 0xb1, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,
+];
+
+/// D03 Vector 3C: Adversarial DNS self-referential pointer loop (0xC00C at DNS+12) = 56B.
+const VEC_MALFORMED_DNS_SELF_LOOP: [u8; 56] = [
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0x08, 0x00, 0x45, 0x00,
+    0x00, 0x2a, 0x22, 0x22, 0x40, 0x00, 0x40, 0x11, 0x46, 0x85, 0xc0, 0xa8, 0x01, 0x64, 0x08, 0x08,
+    0x08, 0x08, 0xd4, 0x33, 0x00, 0x35, 0x00, 0x16, 0xb9, 0x81, 0xde, 0xad, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0c,
 ];
 
 fn eth_ipv4_tcp_base() -> Vec<u8> {
@@ -79,19 +88,40 @@ fn d03_vectors_match_expected_fields() {
     assert_eq!(m1.payload_len, 0);
     assert_eq!(m1.ttl, 64);
 
-    // Vector 2: 802.1Q VLAN + UDP + DNS payload
-    let ParseOutcome::Parsed(m2) =
-        parse_packet(2000, 95, LinkType::Ethernet, &VEC_ETH_VLAN_IPV4_UDP_DNS_PTR)
-    else {
+    // Vector 2: 802.1Q VLAN + UDP + DNS response w/ compression pointer in Answer RR
+    let mut dns_out: Option<DnsMeta> = None;
+    let ParseOutcome::Parsed(m2) = parse_packet_with_dns(
+        2000,
+        95,
+        LinkType::Ethernet,
+        &VEC_ETH_VLAN_IPV4_UDP_DNS_PTR,
+        &mut dns_out,
+    ) else {
         panic!("expected Parsed for VEC_ETH_VLAN_IPV4_UDP_DNS_PTR");
     };
     assert_ne!(m2.meta_flags & meta_flags::HAS_VLAN, 0);
     assert_ne!(m2.meta_flags & meta_flags::IS_DNS, 0);
+    assert_eq!(m2.meta_flags & meta_flags::DNS_ERR, 0);
+    assert_eq!(m2.dns_rcode, 0);
     assert_eq!(m2.vlan_id, 100);
     assert_eq!(m2.proto, 17);
     assert_eq!(m2.src_port, 53);
     assert_eq!(m2.dst_port, 54322);
     assert_eq!(m2.payload_len, 49);
+    let dns_meta = dns_out.expect("DnsMeta should be populated for UDP/53");
+    assert_eq!(dns_meta.id, 0x1234);
+    assert!(dns_meta.qr);
+    assert_eq!(dns_meta.rcode, 0);
+    assert_eq!(dns_meta.qdcount, 1);
+    assert_eq!(dns_meta.qtype, 1);
+    assert_eq!(dns_meta.qclass, 1);
+    assert_eq!(dns_meta.qname_bytes(), b"www.example.com");
+
+    // Verify Answer[0] compression pointer at DNS offset 33 (`0xC0 0x0C` -> offset 12)
+    let mut ans_buf = [0u8; 255];
+    let (ans_len, _) = decode_dns_name(&VEC_ETH_VLAN_IPV4_UDP_DNS_PTR[46..], 49, 33, &mut ans_buf)
+        .expect("Answer RR compression pointer should resolve");
+    assert_eq!(&ans_buf[..ans_len as usize], b"www.example.com");
 
     // Vector 3A: Truncated capture still yields WIRE payload_len = 1460
     let ParseOutcome::Parsed(m3a) =
@@ -113,6 +143,12 @@ fn d03_vectors_match_expected_fields() {
             &VEC_MALFORMED_TCP_OPT_ZERO_LEN
         ),
         ParseOutcome::Malformed(ParseError::MalformedTcpOption)
+    );
+
+    // Vector 3C: Malformed DNS self-referential pointer loop
+    assert_eq!(
+        parse_packet(5000, 56, LinkType::Ethernet, &VEC_MALFORMED_DNS_SELF_LOOP),
+        ParseOutcome::Malformed(ParseError::DnsPointerForwardOrSelf)
     );
 }
 
@@ -356,6 +392,187 @@ fn counters_track_all_categories() {
     assert_eq!(c.ignored_total(), 1);
 }
 
+#[test]
+fn d09_dns_malformed_cases_13_to_15_and_tcp53_skip() {
+    fn wrap_udp53(dns: &[u8], wire_dns_len: Option<usize>) -> (u32, Vec<u8>) {
+        let full_dns_len = wire_dns_len.unwrap_or(dns.len());
+        let udp_len = (8 + full_dns_len) as u16;
+        let ip_len = 20 + udp_len;
+        let wire_len = 14 + ip_len as u32;
+        let mut frame = vec![0u8; 14 + 20 + 8 + dns.len()];
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&ip_len.to_be_bytes());
+        frame[22] = 64;
+        frame[23] = 17;
+        frame[26..30].copy_from_slice(&[192, 0, 2, 10]);
+        frame[30..34].copy_from_slice(&[203, 0, 113, 53]);
+        frame[34..36].copy_from_slice(&53535u16.to_be_bytes());
+        frame[36..38].copy_from_slice(&53u16.to_be_bytes());
+        frame[38..40].copy_from_slice(&udp_len.to_be_bytes());
+        frame[42..].copy_from_slice(dns);
+        (wire_len, frame)
+    }
+
+    fn dns_hdr(qdcount: u16, qr_rcode: (bool, u8)) -> Vec<u8> {
+        let flags: u16 = if qr_rcode.0 { 0x8000 } else { 0 } | (qr_rcode.1 as u16 & 0x0F);
+        let mut v = Vec::with_capacity(12);
+        v.extend_from_slice(&0xBEEFu16.to_be_bytes());
+        v.extend_from_slice(&flags.to_be_bytes());
+        v.extend_from_slice(&qdcount.to_be_bytes());
+        v.extend_from_slice(&[0u8; 6]);
+        v
+    }
+
+    // 13a: self-loop (0xC0 0x0C at DNS+12)
+    let mut d13a = dns_hdr(1, (false, 0));
+    d13a.extend_from_slice(&[0xC0, 0x0C]);
+    assert_eq!(
+        parse_dns_message(&d13a, d13a.len()),
+        DnsParseResult::Malformed(ParseError::DnsPointerForwardOrSelf)
+    );
+
+    // 13b: mutual 2-node loop (12 -> 14, 14 -> 12)
+    let mut d13b = dns_hdr(1, (false, 0));
+    d13b.extend_from_slice(&[0xC0, 0x0E, 0xC0, 0x0C]);
+    assert_eq!(
+        parse_dns_message(&d13b, d13b.len()),
+        DnsParseResult::Malformed(ParseError::DnsPointerForwardOrSelf)
+    );
+
+    // 13c: pointer into DNS header (target < 12)
+    let mut d13c = dns_hdr(1, (false, 0));
+    d13c.extend_from_slice(&[0xC0, 0x00]);
+    assert_eq!(
+        parse_dns_message(&d13c, d13c.len()),
+        DnsParseResult::Malformed(ParseError::DnsPointerIntoHeader)
+    );
+
+    // 14a: Mid-label backward pointer trap (`target = 22 < 33`, inside label at 12!)
+    // offset 12: len=20 (`0x14`), bytes 13..=32 (with byte 22 = 0x0A len=10 -> lands at 33!),
+    // offset 33..35: `0xC0 0x16` (pointer -> 22).
+    let mut d14a = dns_hdr(1, (false, 0));
+    d14a.push(20); // offset 12
+    d14a.extend_from_slice(&[b'a'; 20]); // offsets 13..=32
+    d14a[22] = 10; // inside label: len=10 spanning 23..=32 -> ends at 33!
+    d14a.extend_from_slice(&[0xC0, 0x16]); // offset 33 -> ptr to 22
+    assert_eq!(
+        parse_dns_message(&d14a, d14a.len()),
+        DnsParseResult::Malformed(ParseError::DnsPointerLoop)
+    );
+
+    // 14b: >255 wire octets (5 labels of length 63 -> 320 > 255)
+    let mut d14b = dns_hdr(1, (false, 0));
+    for _ in 0..5 {
+        d14b.push(63);
+        d14b.extend_from_slice(&[b'x'; 63]);
+    }
+    d14b.push(0);
+    assert_eq!(
+        parse_dns_message(&d14b, d14b.len()),
+        DnsParseResult::Malformed(ParseError::DnsNameTooLong)
+    );
+
+    // 14c: > MAX_DNS_JUMPS (17 chained backward pointers: 12:[0x01,'a',0], 15->12, 17->15, ...)
+    let mut d14c = dns_hdr(1, (false, 0));
+    d14c.extend_from_slice(&[0x01, b'a', 0x00]); // offset 12..15
+    let mut prev_ptr_off = 12usize;
+    for _ in 0..17 {
+        let cur_off = d14c.len();
+        d14c.push(0xC0 | ((prev_ptr_off >> 8) as u8));
+        d14c.push((prev_ptr_off & 0xFF) as u8);
+        prev_ptr_off = cur_off;
+    }
+    let mut jbuf = [0u8; 255];
+    assert_eq!(
+        decode_dns_name(&d14c, d14c.len(), prev_ptr_off, &mut jbuf),
+        Err(nc_parse::DnsNameError::Malformed(
+            ParseError::DnsPointerLoop
+        ))
+    );
+
+    // Verify NXDOMAIN response sets DNS_ERR and dns_rcode=3:
+    let mut nx = dns_hdr(1, (true, 3));
+    nx.extend_from_slice(b"\x03bad\x07example\x00\x00\x01\x00\x01");
+    let (wl, frame) = wrap_udp53(&nx, None);
+    let mut dns_out = None;
+    let ParseOutcome::Parsed(nx_meta) =
+        parse_packet_with_dns(1000, wl, LinkType::Ethernet, &frame, &mut dns_out)
+    else {
+        panic!("expected Parsed NXDOMAIN");
+    };
+    assert_eq!(nx_meta.dns_rcode, 3);
+    assert_ne!(nx_meta.meta_flags & meta_flags::DNS_ERR, 0);
+    assert_eq!(dns_out.unwrap().qname_bytes(), b"bad.example");
+
+    // 15a: bad label types (0x41 and 0x80)
+    let mut d15a = dns_hdr(1, (false, 0));
+    d15a.push(0x41);
+    assert_eq!(
+        parse_dns_message(&d15a, d15a.len()),
+        DnsParseResult::Malformed(ParseError::DnsBadLabelType)
+    );
+    d15a[12] = 0x80;
+    assert_eq!(
+        parse_dns_message(&d15a, d15a.len()),
+        DnsParseResult::Malformed(ParseError::DnsBadLabelType)
+    );
+
+    // 15b: out-of-bounds pointer (`0xC0 0xFA` = 250 >= 14) -> caught as forward/self first unless pos > 250;
+    // test with wire_len mismatch in wrap_udp53 + direct decode_dns_name past wire_len:
+    let mut out = [0u8; 255];
+    let mut d15b = vec![0u8; 260];
+    d15b[0..12].copy_from_slice(&dns_hdr(1, (false, 0)));
+    d15b[255..257].copy_from_slice(&[0xC0, 0xFA]); // pos=255, target=250 < 255, but wire_len=240 < 250!
+    assert_eq!(
+        nc_parse::decode_dns_name(&d15b, 240, 255, &mut out),
+        Err(nc_parse::DnsNameError::Malformed(
+            ParseError::DnsTruncatedMalformed
+        ))
+    );
+
+    // 15c: wire DNS header < 12B vs snaplen truncated DNS header
+    let (wl_short, f_short) = wrap_udp53(&[0u8; 6], None);
+    assert_eq!(
+        parse_packet(1000, wl_short, LinkType::Ethernet, &f_short),
+        ParseOutcome::Malformed(ParseError::DnsHeaderTooShort)
+    );
+    let (wl_trunc, f_trunc) = wrap_udp53(&[0u8; 6], Some(30));
+    assert_eq!(
+        parse_packet(1000, wl_trunc, LinkType::Ethernet, &f_trunc),
+        ParseOutcome::Truncated(TruncatedAt::DnsHeaderOrName)
+    );
+
+    // TCP/53 continuation segment must parse cleanly and NEVER emit a DNS error
+    let mut tcp53 = eth_ipv4_tcp_base();
+    tcp53[16..18].copy_from_slice(&50u16.to_be_bytes());
+    tcp53[36..38].copy_from_slice(&53u16.to_be_bytes());
+    tcp53.extend_from_slice(&[0x41, 0xC0, 0x0C, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let mut tcp_dns_out = Some(DnsMeta {
+        id: 1,
+        qr: false,
+        opcode: 0,
+        rcode: 0,
+        qdcount: 0,
+        qtype: 0,
+        qclass: 0,
+        qname_len: 0,
+        qname_truncated: false,
+        qname: [0; 255],
+    });
+    let ParseOutcome::Parsed(tcp_meta) = parse_packet_with_dns(
+        1000,
+        tcp53.len() as u32,
+        LinkType::Ethernet,
+        &tcp53,
+        &mut tcp_dns_out,
+    ) else {
+        panic!("TCP/53 continuation must not fail DNS check");
+    };
+    assert_eq!(tcp_meta.payload_len, 10);
+    assert!(tcp_dns_out.is_none());
+}
+
 proptest! {
     #[test]
     fn arbitrary_bytes_never_panic(
@@ -370,6 +587,15 @@ proptest! {
             LinkType::LoopbackNull,
             LinkType::RawIp,
         ];
-        let _ = parse_packet(1_000_000, wire_len, links[link_idx], &bytes);
+        let mut dns = None;
+        let _ = parse_packet_with_dns(1_000_000, wire_len, links[link_idx], &bytes, &mut dns);
+    }
+
+    #[test]
+    fn arbitrary_dns_bytes_never_panic_and_always_terminate(
+        dns_bytes in prop::collection::vec(any::<u8>(), 0..512),
+        wire_len in 0usize..1024,
+    ) {
+        let _ = parse_dns_message(&dns_bytes, wire_len);
     }
 }

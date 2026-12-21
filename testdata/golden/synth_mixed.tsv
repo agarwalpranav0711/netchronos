@@ -1,0 +1,11 @@
+frame.number	frame.len	frame.cap_len	vlan.id	ip.src	ip.dst	ip.ttl	ip.proto	ip.frag_offset	tcp.srcport	tcp.dstport	tcp.seq_raw	tcp.ack_raw	tcp.flags	tcp.window_size_value	udp.srcport	udp.dstport	dns.qry.name	dns.flags.rcode
+1	54	54		192.0.2.10	198.51.100.20	64	6	0	51000	443	100	0	0x0002	64240				
+2	54	54		198.51.100.20	192.0.2.10	64	6	0	443	51000	500	101	0x0012	64240				
+3	60	60		192.0.2.10	198.51.100.20	64	6	0	51000	443	101	501	0x0010	64240				
+4	75	75	100	192.0.2.10	203.0.113.53	64	17	0							52000	53	example.com	
+5	1514	128		192.0.2.10	198.51.100.20	64	6	0	51000	443	101	501	0x0018	64240				
+6	50	50		192.0.2.10	198.51.100.20	64	17	8										
+7	42	42																
+8	54	54																
+9	54	54																
+10	54	20																
