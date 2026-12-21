@@ -102,22 +102,36 @@ impl<T> Drop for RingInner<T> {
         let _free = FreeSlice(self.meta.0.ptr.as_ptr(), self.meta.0.cap);
 
         if mem::needs_drop::<T>() {
-            let head = self.head.0.load(Ordering::Relaxed);
-            let mut tail = self.tail.0.load(Ordering::Relaxed);
-            let mask = self.meta.0.mask;
-            while tail != head {
-                let idx = tail & mask;
-                // Advance cursor before dropping so a panicking `T::drop` cannot cause double-drop.
-                tail = tail.wrapping_add(1);
-                self.tail.0.store(tail, Ordering::Relaxed);
-                // SAFETY: `idx < cap`, and slots in `[tail_before_step, head)` are initialized and
-                // exclusively owned here since `RingInner` is being dropped with refcount 1.
-                unsafe {
-                    (*self.meta.0.ptr.as_ptr().add(idx)).with_mut(|slot| {
-                        (*slot).assume_init_drop();
-                    });
+            struct DrainRemaining<'a, T>(&'a mut RingInner<T>);
+            impl<T> Drop for DrainRemaining<'_, T> {
+                fn drop(&mut self) {
+                    drain_unconsumed_slots(self.0);
                 }
             }
+
+            let guard = DrainRemaining(self);
+            drain_unconsumed_slots(guard.0);
+            mem::forget(guard);
+        }
+    }
+}
+
+fn drain_unconsumed_slots<T>(ring: &mut RingInner<T>) {
+    let head = ring.head.0.load(Ordering::Relaxed);
+    let mut tail = ring.tail.0.load(Ordering::Relaxed);
+    let mask = ring.meta.0.mask;
+    while tail != head {
+        let idx = tail & mask;
+        // Advance cursor before dropping so a panicking `T::drop` cannot cause double-drop,
+        // and the `DrainRemaining` guard still drops subsequent `[tail, head)` elements on unwind.
+        tail = tail.wrapping_add(1);
+        ring.tail.0.store(tail, Ordering::Relaxed);
+        // SAFETY: `idx < cap`, and slots in `[tail_before_step, head)` are initialized and
+        // exclusively owned here since `RingInner` is being dropped with refcount 1.
+        unsafe {
+            (*ring.meta.0.ptr.as_ptr().add(idx)).with_mut(|slot| {
+                (*slot).assume_init_drop();
+            });
         }
     }
 }
@@ -565,8 +579,8 @@ mod tests {
             });
         }));
         assert!(res.is_err());
-        // Item 1 and Item 2 dropped once each (Item 2 panicked; FreeSlice still freed Box<[...]>).
-        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // All 3 items dropped once each (Item 2 panicked; DrainRemaining dropped Item 3; FreeSlice freed Box).
+        assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[test]

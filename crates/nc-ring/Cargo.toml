@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 
-[target.'cfg(loom)'.dev-dependencies]
+[target.'cfg(loom)'.dependencies]
 loom = "0.7"
 
 [lints]

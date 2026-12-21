@@ -574,6 +574,12 @@ fn d09_dns_malformed_cases_13_to_15_and_tcp53_skip() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: if cfg!(miri) { 4 } else { 256 },
+        failure_persistence: None,
+        .. ProptestConfig::default()
+    })]
+
     #[test]
     fn arbitrary_bytes_never_panic(
         bytes in prop::collection::vec(any::<u8>(), 0..512),
