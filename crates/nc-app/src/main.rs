@@ -5,13 +5,19 @@ mod server;
 
 use crate::server::{AppState, build_router};
 use nc_engine::capture::PcapReader;
+use nc_engine::flow::FlowTable;
 use nc_engine::pipeline::{PipelineConfig, spawn_replay_pipeline};
-use nc_parse::{IgnoredProto, ParseCounters, ParseError, TruncatedAt, parse_packet};
+use nc_engine::store::{BlockBuilder, SegmentReader, SegmentWriter, WriteOptions};
+use nc_parse::{
+    IgnoredProto, PacketMeta, ParseCounters, ParseError, ParseOutcome, TcpOpts, TruncatedAt,
+    parse_packet, parse_packet_full,
+};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
@@ -38,6 +44,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("bench-ablation") if args.len() >= 2 => match run_bench_ablation(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
             eprintln!("Usage:");
             eprintln!("  netchronos replay <file.pcap>");
@@ -45,6 +58,7 @@ fn main() -> ExitCode {
                 "  netchronos serve --pcap <file.pcap> [--port 7420] [--ui-dir web/dist] [--store <path.nchr>]"
             );
             eprintln!("  netchronos bench-check <file.pcap> <truth.json>");
+            eprintln!("  netchronos bench-ablation <file1.pcap> [<file2.pcap> ...]");
             ExitCode::FAILURE
         }
     }
@@ -290,6 +304,112 @@ fn run_bench_check(pcap_path: &str, truth_path: &str) -> Result<(), String> {
         snap.bytes_on_disk,
         snap.ring_full_retries,
     );
+    Ok(())
+}
+
+fn run_bench_ablation(paths: &[String]) -> Result<(), String> {
+    println!(
+        "PacketMeta::size_of = {} bytes (raw 18-col uncompressed row = 50 bytes)",
+        size_of::<PacketMeta>()
+    );
+    for path in paths {
+        let mut reader = PcapReader::open(path).map_err(|e| format!("open {path}: {e}"))?;
+        let lt = reader.header().link_type;
+        let mut flow_table = FlowTable::new();
+        let mut rows: Vec<(PacketMeta, u32, u8)> = Vec::new();
+        while let Some(pkt) = reader
+            .next_packet()
+            .map_err(|e| format!("read {path}: {e}"))?
+        {
+            let mut dns = None;
+            let mut opts = TcpOpts::default();
+            if let ParseOutcome::Parsed(meta) =
+                parse_packet_full(pkt.ts_us, pkt.wire_len, lt, pkt.data, &mut dns, &mut opts)
+            {
+                let out = flow_table.process(&meta, &opts);
+                rows.push((meta, out.flow_id, out.derived_flags));
+            }
+        }
+        let n = rows.len();
+        let raw_struct_bytes = (n * size_of::<PacketMeta>()) as f64;
+        println!("\n=== Dataset: {path} (parsed_packets={n}) ===");
+        println!(
+            "  raw PacketMeta:   {:.2} B/pkt ({} bytes total)",
+            size_of::<PacketMeta>() as f64,
+            n * size_of::<PacketMeta>()
+        );
+
+        for &(label, opts) in &[
+            (
+                "uncompressed v0-eq (Raw)",
+                WriteOptions {
+                    enable_encodings: false,
+                    enable_lz4: false,
+                },
+            ),
+            (
+                "v1 encodings only",
+                WriteOptions {
+                    enable_encodings: true,
+                    enable_lz4: false,
+                },
+            ),
+            (
+                "v1 + lz4_flex",
+                WriteOptions {
+                    enable_encodings: true,
+                    enable_lz4: true,
+                },
+            ),
+        ] {
+            let store_path =
+                std::env::temp_dir().join(format!("nc_ablation_{}.nchr", std::process::id()));
+            let t_enc = Instant::now();
+            let mut writer = SegmentWriter::create_with_options(&store_path, opts)
+                .map_err(|e| format!("create store: {e}"))?;
+            let mut builder = BlockBuilder::new();
+            for &(ref meta, fid, df) in &rows {
+                if builder.push(meta, fid, df) {
+                    writer
+                        .flush_block(&mut builder)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            writer
+                .flush_block(&mut builder)
+                .map_err(|e| e.to_string())?;
+            let entries = writer.seal().map_err(|e| e.to_string())?;
+            let disk_bytes = writer.bytes_on_disk();
+            drop(writer);
+            let enc_s = t_enc.elapsed().as_secs_f64();
+
+            let t_dec = Instant::now();
+            let seg_reader = SegmentReader::open(&store_path).map_err(|e| e.to_string())?;
+            let mut dec_pkts = 0u64;
+            for entry in seg_reader.blocks() {
+                let blk = seg_reader.read_block(entry).map_err(|e| e.to_string())?;
+                dec_pkts += u64::from(blk.packet_count);
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let _ = std::fs::remove_file(&store_path);
+            if dec_pkts != n as u64 {
+                return Err(format!("decoded {dec_pkts} != {n}"));
+            }
+
+            let enc_mb_s = (raw_struct_bytes / (1024.0 * 1024.0)) / enc_s.max(1e-6);
+            let dec_mb_s = (raw_struct_bytes / (1024.0 * 1024.0)) / dec_s.max(1e-6);
+            println!(
+                "  {label:<24}: {:.2} B/pkt ({} B total, {} blocks) | encode {:.1} MB/s ({:.1} ms) | decode {:.1} MB/s ({:.1} ms)",
+                disk_bytes as f64 / n.max(1) as f64,
+                disk_bytes,
+                entries.len(),
+                enc_mb_s,
+                enc_s * 1000.0,
+                dec_mb_s,
+                dec_s * 1000.0,
+            );
+        }
+    }
     Ok(())
 }
 
