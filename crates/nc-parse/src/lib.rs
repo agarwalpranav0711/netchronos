@@ -58,7 +58,7 @@ pub mod meta_flags {
 /// Rust note: `#[repr(C)]` fixes field order in memory (unlike default `repr(Rust)`),
 /// keeping the struct exactly 48 bytes with zero hidden padding.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PacketMeta {
     pub ts_us: u64,
     pub wire_len: u32,

@@ -3,5 +3,6 @@
 pub mod capture;
 pub mod detect;
 pub mod flow;
+pub mod pipeline;
 pub mod rollup;
 pub mod store;

@@ -12,7 +12,12 @@ live-capture = ["dep:pcap"]
 [dependencies]
 nc-ring = { path = "../nc-ring" }
 nc-parse = { path = "../nc-parse" }
+crc32c = "0.6.9"
+arc-swap = "1.9.5"
 pcap = { version = "2.5", optional = true }
+
+[dev-dependencies]
+proptest = "1"
 
 [lints]
 workspace = true

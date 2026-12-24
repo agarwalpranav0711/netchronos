@@ -26,7 +26,8 @@ logs/
 !testdata/synth_*.pcap
 !testdata/golden/*.tsv
 
-# Frontend & Python caches
+# Frontend, benchmark & Python caches
+/benchdata/
 /web/node_modules/
 /web/dist/
 __pycache__/
