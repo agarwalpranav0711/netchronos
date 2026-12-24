@@ -27,6 +27,7 @@ logs/
 !testdata/golden/*.tsv
 
 # Frontend, benchmark & Python caches
+/artifacts/
 /benchdata/
 /web/node_modules/
 /web/dist/

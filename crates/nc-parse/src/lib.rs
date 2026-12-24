@@ -233,6 +233,17 @@ impl ParseCounters {
     }
 }
 
+/// Compact stack-allocated TCP options extracted on the hot path without inflating `PacketMeta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TcpOpts {
+    pub mss: Option<u16>,
+    pub ts_val: Option<u32>,
+    pub ts_ecr: Option<u32>,
+    pub window_scale: Option<u8>,
+    pub has_sack_permitted: bool,
+    pub has_sack: bool,
+}
+
 /// Parses a single captured frame into `PacketMeta` without panicking or allocating.
 pub fn parse_packet(
     ts_us: u64,
@@ -241,7 +252,15 @@ pub fn parse_packet(
     cap_buf: &[u8],
 ) -> ParseOutcome {
     let mut ignored_dns = None;
-    parse_packet_with_dns(ts_us, wire_len, link_type, cap_buf, &mut ignored_dns)
+    let mut ignored_tcp = TcpOpts::default();
+    parse_packet_full(
+        ts_us,
+        wire_len,
+        link_type,
+        cap_buf,
+        &mut ignored_dns,
+        &mut ignored_tcp,
+    )
 }
 
 /// Parses a single captured frame and writes optional UDP/53 `DnsMeta` out-of-band.
@@ -252,7 +271,28 @@ pub fn parse_packet_with_dns(
     cap_buf: &[u8],
     dns_out: &mut Option<DnsMeta>,
 ) -> ParseOutcome {
+    let mut ignored_tcp = TcpOpts::default();
+    parse_packet_full(
+        ts_us,
+        wire_len,
+        link_type,
+        cap_buf,
+        dns_out,
+        &mut ignored_tcp,
+    )
+}
+
+/// Parses a single captured frame and writes `DnsMeta` + `TcpOpts` out-of-band.
+pub fn parse_packet_full(
+    ts_us: u64,
+    wire_len: u32,
+    link_type: LinkType,
+    cap_buf: &[u8],
+    dns_out: &mut Option<DnsMeta>,
+    tcp_opts_out: &mut TcpOpts,
+) -> ParseOutcome {
     *dns_out = None;
+    *tcp_opts_out = TcpOpts::default();
     let mut cursor = PacketCursor::new(cap_buf);
     let wire_len_usize = wire_len as usize;
     let cap_len_u16 = cap_buf.len().min(u16::MAX as usize) as u16;
@@ -291,6 +331,7 @@ pub fn parse_packet_with_dns(
         vlan_id,
         meta_flags,
         dns_out,
+        tcp_opts_out,
     )
 }
 
@@ -428,6 +469,7 @@ fn parse_ipv4_and_l4(
     vlan_id: u16,
     mut meta_flags: u8,
     dns_out: &mut Option<DnsMeta>,
+    tcp_opts_out: &mut TcpOpts,
 ) -> ParseOutcome {
     if let Err(short) = cursor.check_wire_vs_cap(20, wire_len_usize) {
         return match short {
@@ -535,6 +577,7 @@ fn parse_ipv4_and_l4(
             ttl,
             ip_flags,
             meta_flags,
+            tcp_opts_out,
         ),
         17 => parse_udp(
             cursor,
@@ -567,6 +610,7 @@ fn parse_tcp(
     ttl: u8,
     ip_flags: u8,
     mut meta_flags: u8,
+    tcp_opts_out: &mut TcpOpts,
 ) -> ParseOutcome {
     if ip_wire_payload_len < 20 {
         return ParseOutcome::Malformed(ParseError::TcpHeaderExceedsIpPayload);
@@ -598,7 +642,7 @@ fn parse_tcp(
         let Some(opts) = cursor.take_slice(opts_len) else {
             return ParseOutcome::Truncated(TruncatedAt::TcpHeader);
         };
-        if let Err(err) = validate_tcp_options(opts) {
+        if let Err(err) = validate_and_parse_tcp_options(opts, tcp_opts_out) {
             return ParseOutcome::Malformed(err);
         }
     }
@@ -627,7 +671,7 @@ fn parse_tcp(
     })
 }
 
-fn validate_tcp_options(opts: &[u8]) -> Result<(), ParseError> {
+fn validate_and_parse_tcp_options(opts: &[u8], out: &mut TcpOpts) -> Result<(), ParseError> {
     let mut cur = PacketCursor::new(opts);
     while let Some([kind]) = cur.take_array::<1>().copied() {
         match kind {
@@ -641,8 +685,49 @@ fn validate_tcp_options(opts: &[u8]) -> Result<(), ParseError> {
                     return Err(ParseError::MalformedTcpOption);
                 }
                 let val_len = (opt_len as usize) - 2;
-                if cur.take_slice(val_len).is_none() {
+                let Some(val) = cur.take_slice(val_len) else {
                     return Err(ParseError::MalformedTcpOption);
+                };
+                match (kind, opt_len) {
+                    (2, 4) => {
+                        if let (Some(&b0), Some(&b1)) = (val.first(), val.get(1)) {
+                            out.mss = Some(u16::from_be_bytes([b0, b1]));
+                        }
+                    }
+                    (3, 3) => {
+                        if let Some(&shift) = val.first() {
+                            out.window_scale = Some(shift.min(14));
+                        }
+                    }
+                    (4, 2) => out.has_sack_permitted = true,
+                    (5, l) if l >= 10 && (l - 2).is_multiple_of(8) && l <= 34 => {
+                        out.has_sack = true;
+                    }
+                    (8, 10) => {
+                        if let (
+                            Some(&a0),
+                            Some(&a1),
+                            Some(&a2),
+                            Some(&a3),
+                            Some(&b0),
+                            Some(&b1),
+                            Some(&b2),
+                            Some(&b3),
+                        ) = (
+                            val.first(),
+                            val.get(1),
+                            val.get(2),
+                            val.get(3),
+                            val.get(4),
+                            val.get(5),
+                            val.get(6),
+                            val.get(7),
+                        ) {
+                            out.ts_val = Some(u32::from_be_bytes([a0, a1, a2, a3]));
+                            out.ts_ecr = Some(u32::from_be_bytes([b0, b1, b2, b3]));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

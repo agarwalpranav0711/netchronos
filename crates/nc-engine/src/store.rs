@@ -23,7 +23,7 @@ pub const FILE_HEADER_LEN: usize = 16;
 pub const BLOCK_MAGIC: [u8; 4] = *b"NBLK";
 pub const BLOCK_PREAMBLE_LEN: usize = 64;
 pub const MAX_BLOCK_ROWS: usize = 65_536;
-pub const ROW_BYTES_V0: usize = 33;
+pub const ROW_BYTES_V0: usize = 50;
 pub const MAX_V0_BODY_BYTES: usize = MAX_BLOCK_ROWS * ROW_BYTES_V0;
 
 /// Metadata index entry for one flushed `.nchr` block.
@@ -48,11 +48,17 @@ pub struct ColumnBlock {
     pub payload_len: Vec<u32>,
     pub src_ip: Vec<u32>,
     pub dst_ip: Vec<u32>,
+    pub seq: Vec<u32>,
+    pub ack: Vec<u32>,
+    pub flow_id: Vec<u32>,
     pub src_port: Vec<u16>,
     pub dst_port: Vec<u16>,
+    pub window: Vec<u16>,
+    pub cap_len: Vec<u16>,
     pub proto: Vec<u8>,
     pub tcp_flags: Vec<u8>,
     pub meta_flags: Vec<u8>,
+    pub derived_flags: Vec<u8>,
     pub ttl: Vec<u8>,
     pub dns_rcode: Vec<u8>,
 }
@@ -118,11 +124,17 @@ pub struct BlockBuilder {
     payload_len: Vec<u32>,
     src_ip: Vec<u32>,
     dst_ip: Vec<u32>,
+    seq: Vec<u32>,
+    ack: Vec<u32>,
+    flow_id: Vec<u32>,
     src_port: Vec<u16>,
     dst_port: Vec<u16>,
+    window: Vec<u16>,
+    cap_len: Vec<u16>,
     proto: Vec<u8>,
     tcp_flags: Vec<u8>,
     meta_flags: Vec<u8>,
+    derived_flags: Vec<u8>,
     ttl: Vec<u8>,
     dns_rcode: Vec<u8>,
     ts_min: u64,
@@ -136,7 +148,7 @@ impl Default for BlockBuilder {
 }
 
 impl BlockBuilder {
-    /// Pre-allocates all 12 column buffers at capacity `MAX_BLOCK_ROWS` (`65_536`).
+    /// Pre-allocates all 18 column buffers at capacity `MAX_BLOCK_ROWS` (`65_536`).
     pub fn new() -> Self {
         Self {
             ts_us: Vec::with_capacity(MAX_BLOCK_ROWS),
@@ -144,11 +156,17 @@ impl BlockBuilder {
             payload_len: Vec::with_capacity(MAX_BLOCK_ROWS),
             src_ip: Vec::with_capacity(MAX_BLOCK_ROWS),
             dst_ip: Vec::with_capacity(MAX_BLOCK_ROWS),
+            seq: Vec::with_capacity(MAX_BLOCK_ROWS),
+            ack: Vec::with_capacity(MAX_BLOCK_ROWS),
+            flow_id: Vec::with_capacity(MAX_BLOCK_ROWS),
             src_port: Vec::with_capacity(MAX_BLOCK_ROWS),
             dst_port: Vec::with_capacity(MAX_BLOCK_ROWS),
+            window: Vec::with_capacity(MAX_BLOCK_ROWS),
+            cap_len: Vec::with_capacity(MAX_BLOCK_ROWS),
             proto: Vec::with_capacity(MAX_BLOCK_ROWS),
             tcp_flags: Vec::with_capacity(MAX_BLOCK_ROWS),
             meta_flags: Vec::with_capacity(MAX_BLOCK_ROWS),
+            derived_flags: Vec::with_capacity(MAX_BLOCK_ROWS),
             ttl: Vec::with_capacity(MAX_BLOCK_ROWS),
             dns_rcode: Vec::with_capacity(MAX_BLOCK_ROWS),
             ts_min: u64::MAX,
@@ -168,11 +186,11 @@ impl BlockBuilder {
         self.ts_us.len() >= MAX_BLOCK_ROWS
     }
 
-    /// Appends one parsed packet header; returns `true` when the block reaches `65_536` rows.
+    /// Appends one parsed packet header + flow outputs; returns `true` when full (`65_536` rows).
     ///
     /// # Panics
     /// Panics if called when already full without flushing first.
-    pub fn push(&mut self, meta: &PacketMeta) -> bool {
+    pub fn push(&mut self, meta: &PacketMeta, flow_id: u32, derived_flags: u8) -> bool {
         assert!(
             self.ts_us.len() < MAX_BLOCK_ROWS,
             "BlockBuilder overflow before flush"
@@ -189,11 +207,17 @@ impl BlockBuilder {
         self.payload_len.push(meta.payload_len);
         self.src_ip.push(meta.src_ip);
         self.dst_ip.push(meta.dst_ip);
+        self.seq.push(meta.seq);
+        self.ack.push(meta.ack);
+        self.flow_id.push(flow_id);
         self.src_port.push(meta.src_port);
         self.dst_port.push(meta.dst_port);
+        self.window.push(meta.window);
+        self.cap_len.push(meta.cap_len);
         self.proto.push(meta.proto);
         self.tcp_flags.push(meta.tcp_flags);
         self.meta_flags.push(meta.meta_flags);
+        self.derived_flags.push(derived_flags);
         self.ttl.push(meta.ttl);
         self.dns_rcode.push(meta.dns_rcode);
         self.ts_us.len() == MAX_BLOCK_ROWS
@@ -206,11 +230,17 @@ impl BlockBuilder {
         self.payload_len.clear();
         self.src_ip.clear();
         self.dst_ip.clear();
+        self.seq.clear();
+        self.ack.clear();
+        self.flow_id.clear();
         self.src_port.clear();
         self.dst_port.clear();
+        self.window.clear();
+        self.cap_len.clear();
         self.proto.clear();
         self.tcp_flags.clear();
         self.meta_flags.clear();
+        self.derived_flags.clear();
         self.ttl.clear();
         self.dns_rcode.clear();
         self.ts_min = u64::MAX;
@@ -235,15 +265,31 @@ impl BlockBuilder {
         for &v in &self.dst_ip {
             body.extend_from_slice(&v.to_le_bytes());
         }
+        for &v in &self.seq {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.ack {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.flow_id {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
         for &v in &self.src_port {
             body.extend_from_slice(&v.to_le_bytes());
         }
         for &v in &self.dst_port {
             body.extend_from_slice(&v.to_le_bytes());
         }
+        for &v in &self.window {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.cap_len {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
         body.extend_from_slice(&self.proto);
         body.extend_from_slice(&self.tcp_flags);
         body.extend_from_slice(&self.meta_flags);
+        body.extend_from_slice(&self.derived_flags);
         body.extend_from_slice(&self.ttl);
         body.extend_from_slice(&self.dns_rcode);
     }
@@ -452,11 +498,17 @@ fn decode_v0_body(
     let payload_len = take_u32_col(&mut cur, count)?;
     let src_ip = take_u32_col(&mut cur, count)?;
     let dst_ip = take_u32_col(&mut cur, count)?;
+    let seq = take_u32_col(&mut cur, count)?;
+    let ack = take_u32_col(&mut cur, count)?;
+    let flow_id = take_u32_col(&mut cur, count)?;
     let src_port = take_u16_col(&mut cur, count)?;
     let dst_port = take_u16_col(&mut cur, count)?;
+    let window = take_u16_col(&mut cur, count)?;
+    let cap_len = take_u16_col(&mut cur, count)?;
     let proto = take_u8_col(&mut cur, count)?;
     let tcp_flags = take_u8_col(&mut cur, count)?;
     let meta_flags = take_u8_col(&mut cur, count)?;
+    let derived_flags = take_u8_col(&mut cur, count)?;
     let ttl = take_u8_col(&mut cur, count)?;
     let dns_rcode = take_u8_col(&mut cur, count)?;
 
@@ -469,11 +521,17 @@ fn decode_v0_body(
         payload_len,
         src_ip,
         dst_ip,
+        seq,
+        ack,
+        flow_id,
         src_port,
         dst_port,
+        window,
+        cap_len,
         proto,
         tcp_flags,
         meta_flags,
+        derived_flags,
         ttl,
         dns_rcode,
     })
@@ -629,8 +687,12 @@ mod tests {
             assert_eq!(block.payload_len[i], m.payload_len);
             assert_eq!(block.src_ip[i], m.src_ip);
             assert_eq!(block.dst_ip[i], m.dst_ip);
+            assert_eq!(block.seq[i], m.seq);
+            assert_eq!(block.ack[i], m.ack);
             assert_eq!(block.src_port[i], m.src_port);
             assert_eq!(block.dst_port[i], m.dst_port);
+            assert_eq!(block.window[i], m.window);
+            assert_eq!(block.cap_len[i], m.cap_len);
             assert_eq!(block.proto[i], m.proto);
             assert_eq!(block.tcp_flags[i], m.tcp_flags);
             assert_eq!(block.meta_flags[i], m.meta_flags);
@@ -645,8 +707,8 @@ mod tests {
             let tmp = TempFile::new("prop");
             let mut builder = BlockBuilder::new();
             let mut writer = SegmentWriter::create(&tmp.path).unwrap();
-            for m in &rows {
-                if builder.push(m) {
+            for (idx, m) in rows.iter().enumerate() {
+                if builder.push(m, (idx + 1) as u32, (idx & 0x7F) as u8) {
                     writer.flush_block(&mut builder).unwrap();
                 }
             }
@@ -656,6 +718,10 @@ mod tests {
             prop_assert_eq!(entries.len(), 1);
             let block = reader.read_block(&entries[0]).unwrap();
             assert_block_matches(&block, &rows);
+            for idx in 0..rows.len() {
+                prop_assert_eq!(block.flow_id[idx], (idx + 1) as u32);
+                prop_assert_eq!(block.derived_flags[idx], (idx & 0x7F) as u8);
+            }
         }
     }
 
@@ -683,7 +749,7 @@ mod tests {
                 ..PacketMeta::default()
             };
             rows.push(m);
-            if builder.push(&m) {
+            if builder.push(&m, (i + 1) as u32, 0) {
                 writer.flush_block(&mut builder).unwrap();
             }
         }
@@ -707,11 +773,15 @@ mod tests {
         let mut builder = BlockBuilder::new();
         let mut writer = SegmentWriter::create(&tmp.path).unwrap();
         for i in 0..16 {
-            builder.push(&PacketMeta {
-                ts_us: 1_000 + i,
-                wire_len: 100,
-                ..PacketMeta::default()
-            });
+            builder.push(
+                &PacketMeta {
+                    ts_us: 1_000 + i,
+                    wire_len: 100,
+                    ..PacketMeta::default()
+                },
+                1,
+                0,
+            );
         }
         let entry = writer.flush_block(&mut builder).unwrap().unwrap();
         drop(writer);
@@ -743,11 +813,15 @@ mod tests {
         let mut builder = BlockBuilder::new();
         let mut writer = SegmentWriter::create(&tmp.path).unwrap();
         for i in 0..32 {
-            builder.push(&PacketMeta {
-                ts_us: 10_000 + i,
-                wire_len: 80,
-                ..PacketMeta::default()
-            });
+            builder.push(
+                &PacketMeta {
+                    ts_us: 10_000 + i,
+                    wire_len: 80,
+                    ..PacketMeta::default()
+                },
+                1,
+                0,
+            );
         }
         let entry = writer.flush_block(&mut builder).unwrap().unwrap();
         drop(writer);
@@ -778,11 +852,15 @@ mod tests {
         let tmp = TempFile::new("absurd");
         let mut builder = BlockBuilder::new();
         let mut writer = SegmentWriter::create(&tmp.path).unwrap();
-        builder.push(&PacketMeta {
-            ts_us: 1,
-            wire_len: 64,
-            ..PacketMeta::default()
-        });
+        builder.push(
+            &PacketMeta {
+                ts_us: 1,
+                wire_len: 64,
+                ..PacketMeta::default()
+            },
+            1,
+            0,
+        );
         let entry = writer.flush_block(&mut builder).unwrap().unwrap();
         drop(writer);
 

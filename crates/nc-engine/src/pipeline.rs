@@ -5,10 +5,11 @@
 //! packet ingest or disk writes.
 
 use crate::capture::PcapReader;
+use crate::flow::{FlowSummary, FlowTable};
 use crate::rollup::{Bucket1s, Rollup1s};
 use crate::store::{BlockBuilder, BlockIndexEntry, SegmentWriter};
 use arc_swap::ArcSwap;
-use nc_parse::{LinkType, ParseCounters, ParseOutcome, parse_packet};
+use nc_parse::{LinkType, ParseCounters, ParseOutcome, TcpOpts, parse_packet_full};
 use nc_ring::{DEFAULT_RING_CAPACITY, DEFAULT_SNAPLEN, PacketSlot, channel};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,6 +57,9 @@ pub struct StoreSnapshot {
     pub blocks: Vec<BlockIndexEntry>,
     pub bytes_on_disk: u64,
     pub buckets: Vec<Bucket1s>,
+    pub active_flows: usize,
+    pub flow_evictions: u64,
+    pub flows: Vec<FlowSummary>,
     pub min_ts_us: Option<u64>,
     pub max_ts_us: Option<u64>,
     pub sealed_before_ts_us: u64,
@@ -74,6 +78,9 @@ impl Default for StoreSnapshot {
             blocks: Vec::new(),
             bytes_on_disk: 0,
             buckets: Vec::new(),
+            active_flows: 0,
+            flow_evictions: 0,
+            flows: Vec::new(),
             min_ts_us: None,
             max_ts_us: None,
             sealed_before_ts_us: 0,
@@ -217,6 +224,7 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 writer: SegmentWriter,
                 builder: BlockBuilder,
                 rollup: Rollup1s,
+                flow_table: FlowTable,
                 counters: ParseCounters,
                 min_ts_us: Option<u64>,
                 max_ts_us: Option<u64>,
@@ -229,16 +237,26 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     let cap_len = (slot.cap_len as usize).min(DEFAULT_SNAPLEN);
                     let lt = LinkType::from_pcap_dlt(slot.link_type as u32)
                         .unwrap_or(LinkType::Ethernet);
-                    let outcome =
-                        parse_packet(slot.ts_us, slot.wire_len, lt, &slot.data[..cap_len]);
+                    let mut dns_out = None;
+                    let mut tcp_opts = TcpOpts::default();
+                    let outcome = parse_packet_full(
+                        slot.ts_us,
+                        slot.wire_len,
+                        lt,
+                        &slot.data[..cap_len],
+                        &mut dns_out,
+                        &mut tcp_opts,
+                    );
                     self.counters.record(&outcome);
                     if let ParseOutcome::Parsed(meta) = outcome {
                         self.min_ts_us =
                             Some(self.min_ts_us.map_or(meta.ts_us, |m| m.min(meta.ts_us)));
                         self.max_ts_us =
                             Some(self.max_ts_us.map_or(meta.ts_us, |m| m.max(meta.ts_us)));
-                        self.rollup.push(&meta);
-                        if self.builder.push(&meta)
+                        let flow = self.flow_table.process(&meta, &tcp_opts);
+                        self.rollup
+                            .push(&meta, flow.derived_flags, flow.rtt_sample_us);
+                        if self.builder.push(&meta, flow.flow_id, flow.derived_flags)
                             && let Err(e) = self.writer.flush_block(&mut self.builder)
                         {
                             self.writer_err = Some(e.to_string());
@@ -254,6 +272,7 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                         .map_err(|e| format!("failed creating {}: {e}", store_path.display()))?,
                     builder: BlockBuilder::new(),
                     rollup: Rollup1s::new(),
+                    flow_table: FlowTable::new(),
                     counters: ParseCounters::default(),
                     min_ts_us: None,
                     max_ts_us: None,
@@ -279,6 +298,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                             blocks: state.writer.blocks().to_vec(),
                             bytes_on_disk: state.writer.bytes_on_disk(),
                             buckets: state.rollup.snapshot_buckets(),
+                            active_flows: state.flow_table.active_flows(),
+                            flow_evictions: state.flow_table.evictions(),
+                            flows: Vec::new(),
                             min_ts_us: state.min_ts_us,
                             max_ts_us: state.max_ts_us,
                             sealed_before_ts_us: state
@@ -313,6 +335,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 let blocks = state.writer.blocks().to_vec();
                 let bytes_on_disk = state.writer.bytes_on_disk();
                 let buckets = state.rollup.finish();
+                let active_flows = state.flow_table.active_flows();
+                let flow_evictions = state.flow_table.evictions();
+                let flows = state.flow_table.snapshot_summaries();
                 let prev_err = snap_w.load().error.clone();
                 let sealed_before_ts_us = state.max_ts_us.map_or(0, |t| t.saturating_add(1));
 
@@ -326,6 +351,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     blocks,
                     bytes_on_disk,
                     buckets,
+                    active_flows,
+                    flow_evictions,
+                    flows,
                     min_ts_us: state.min_ts_us,
                     max_ts_us: state.max_ts_us,
                     sealed_before_ts_us,
@@ -355,6 +383,7 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
 mod tests {
     use super::*;
     use crate::store::SegmentReader;
+    use nc_parse::parse_packet;
     use std::path::Path;
 
     fn repo_path(rel: &str) -> PathBuf {

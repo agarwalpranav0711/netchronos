@@ -132,6 +132,10 @@ mod tests {
                     retx: 0,
                     rtt_p50_us: 0,
                     rtt_p99_us: 0,
+                    rtt_min_us: u32::MAX,
+                    rtt_max_us: 0,
+                    rtt_sum_us: 0,
+                    rtt_count: 0,
                     drops: 0,
                     peak_1ms_pps: 5_000 + i as u32 * 1_000,
                 })

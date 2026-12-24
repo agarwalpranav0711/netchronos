@@ -3,8 +3,8 @@
 
 use nc_parse::{
     DnsMeta, DnsParseResult, IgnoredProto, LinkType, ParseCounters, ParseError, ParseOutcome,
-    TruncatedAt, decode_dns_name, meta_flags, parse_dns_message, parse_packet,
-    parse_packet_with_dns,
+    TcpOpts, TruncatedAt, decode_dns_name, meta_flags, parse_dns_message, parse_packet,
+    parse_packet_full, parse_packet_with_dns,
 };
 use proptest::prelude::*;
 
@@ -604,4 +604,60 @@ proptest! {
     ) {
         let _ = parse_dns_message(&dns_bytes, wire_len);
     }
+}
+
+#[test]
+fn tcp_options_extracted_with_ws_clamp_sack_timestamps_and_zero_len_guard() {
+    let mut dns = None;
+    let mut opts = TcpOpts::default();
+    let ParseOutcome::Parsed(_) = parse_packet_full(
+        1000,
+        VEC_ETH_IPV4_TCP_SYN.len() as u32,
+        LinkType::Ethernet,
+        &VEC_ETH_IPV4_TCP_SYN,
+        &mut dns,
+        &mut opts,
+    ) else {
+        panic!("expected Parsed for VEC_ETH_IPV4_TCP_SYN");
+    };
+    assert_eq!(opts.mss, Some(1460));
+    assert_eq!(opts.ts_val, Some(0x1234_5678));
+    assert_eq!(opts.ts_ecr, Some(0));
+    assert_eq!(opts.window_scale, Some(7));
+    assert!(opts.has_sack_permitted);
+    assert!(!opts.has_sack);
+
+    // Custom frame: WS shift=20 (must clamp to 14 per RFC 7323) + SACK (1 block: len=10)
+    let mut pkt = eth_ipv4_tcp_base();
+    pkt[46] = 0x90; // doff = 9 (36 bytes = 20 base + 16 options)
+    // Options: WS(kind=3, len=3, shift=20), NOP, SACK(kind=5, len=10, 8 bytes edges), EOL, EOL
+    pkt.extend_from_slice(&[3, 3, 20, 1, 5, 10, 0, 0, 0, 100, 0, 0, 0, 200, 0, 0]);
+    let ip_tot = (pkt.len() - 14) as u16;
+    pkt[16..18].copy_from_slice(&ip_tot.to_be_bytes());
+    let mut opts2 = TcpOpts::default();
+    let ParseOutcome::Parsed(_) = parse_packet_full(
+        2000,
+        pkt.len() as u32,
+        LinkType::Ethernet,
+        &pkt,
+        &mut dns,
+        &mut opts2,
+    ) else {
+        panic!("expected Parsed for WS+SACK test frame");
+    };
+    assert_eq!(opts2.window_scale, Some(14));
+    assert!(opts2.has_sack);
+
+    // D03 Vector 3B: option len=0 terminates cleanly with MalformedTcpOption
+    assert_eq!(
+        parse_packet_full(
+            3000,
+            VEC_MALFORMED_TCP_OPT_ZERO_LEN.len() as u32,
+            LinkType::Ethernet,
+            &VEC_MALFORMED_TCP_OPT_ZERO_LEN,
+            &mut dns,
+            &mut opts2,
+        ),
+        ParseOutcome::Malformed(ParseError::MalformedTcpOption)
+    );
 }
