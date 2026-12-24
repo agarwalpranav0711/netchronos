@@ -9,6 +9,7 @@
       :root {
         --bg: #0b0f17;
         --panel: #111827;
+        --panel-alt: #0f172a;
         --border: #334155;
         --text: #f8fafc;
         --muted: #94a3b8;
@@ -34,8 +35,8 @@
       body {
         display: flex;
         flex-direction: column;
-        padding: 12px 16px;
-        gap: 10px;
+        padding: 10px 14px;
+        gap: 8px;
       }
       header {
         display: flex;
@@ -46,12 +47,13 @@
         background: var(--panel);
         border: 1px solid var(--border);
         border-radius: 8px;
-        padding: 10px 14px;
+        padding: 8px 12px;
       }
       .title-group {
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 8px;
+        flex-wrap: wrap;
       }
       .brand {
         font-weight: 700;
@@ -59,21 +61,25 @@
         letter-spacing: 0.02em;
       }
       .pill {
-        font-size: 12px;
+        font-size: 11px;
         padding: 2px 8px;
         border-radius: 999px;
         border: 1px solid var(--border);
         color: var(--muted);
-        background: #0f172a;
+        background: var(--panel-alt);
       }
       .pill.ok {
         color: var(--teal);
         border-color: #115e59;
       }
+      .pill.res {
+        color: var(--sky);
+        border-color: #0369a1;
+      }
       .health-bar {
         display: flex;
         flex-wrap: wrap;
-        gap: 14px;
+        gap: 12px;
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-variant-numeric: tabular-nums;
         font-size: 12px;
@@ -87,7 +93,8 @@
         align-items: center;
         gap: 8px;
       }
-      button {
+      button,
+      .btn-link {
         background: #1e293b;
         color: var(--text);
         border: 1px solid var(--border);
@@ -95,14 +102,18 @@
         padding: 4px 10px;
         font-size: 12px;
         cursor: pointer;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
       }
-      button:hover {
+      button:hover,
+      .btn-link:hover {
         background: #334155;
       }
       .chart-wrap {
         position: relative;
-        flex: 1 1 auto;
-        min-height: 360px;
+        flex: 1 1 320px;
+        min-height: 290px;
         background: var(--panel);
         border: 1px solid var(--border);
         border-radius: 8px;
@@ -133,12 +144,12 @@
         color: var(--text);
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
         z-index: 10;
-        min-width: 190px;
+        min-width: 205px;
       }
       .legend {
         display: flex;
         flex-wrap: wrap;
-        gap: 16px;
+        gap: 14px;
         font-size: 12px;
         color: var(--muted);
         padding: 0 4px;
@@ -148,8 +159,163 @@
         width: 10px;
         height: 10px;
         border-radius: 2px;
-        margin-right: 6px;
+        margin-right: 5px;
         vertical-align: middle;
+      }
+      .inspector-grid {
+        display: none;
+        grid-template-columns: 1.08fr 1fr;
+        gap: 10px;
+        height: 290px;
+        min-height: 230px;
+      }
+      .inspector-grid.open {
+        display: grid;
+      }
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .panel-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel-alt);
+        font-size: 12px;
+      }
+      .panel-title {
+        font-weight: 600;
+        color: var(--text);
+      }
+      .panel-sub {
+        color: var(--muted);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+      }
+      .table-scroll {
+        flex: 1 1 auto;
+        overflow: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-variant-numeric: tabular-nums;
+        font-size: 11px;
+      }
+      th,
+      td {
+        padding: 4px 5px;
+        border-bottom: 1px solid #1e293b;
+        text-align: left;
+        white-space: nowrap;
+      }
+      th {
+        position: sticky;
+        top: 0;
+        background: var(--panel-alt);
+        color: var(--muted);
+        cursor: pointer;
+        user-select: none;
+        z-index: 2;
+      }
+      th.num,
+      td.num {
+        text-align: right;
+      }
+      tr.flow-row {
+        cursor: pointer;
+      }
+      tr.flow-row:hover {
+        background: #1e293b;
+      }
+      tr.flow-row.selected {
+        background: rgba(56, 189, 248, 0.14);
+      }
+      .drill-head-row {
+        display: grid;
+        grid-template-columns: 74px 60px 22px 66px 68px 68px 46px 50px 1fr;
+        gap: 4px;
+        padding: 4px 6px;
+        background: var(--panel-alt);
+        border-bottom: 1px solid var(--border);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10.5px;
+        color: var(--muted);
+      }
+      .drill-scroll {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        position: relative;
+      }
+      .drill-spacer {
+        position: relative;
+        width: 100%;
+      }
+      .drill-viewport {
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 0;
+      }
+      .drill-row {
+        height: 28px;
+        line-height: 28px;
+        display: grid;
+        grid-template-columns: 74px 60px 22px 66px 68px 68px 46px 50px 1fr;
+        gap: 4px;
+        padding: 0 6px;
+        border-bottom: 1px solid #1e293b;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-variant-numeric: tabular-nums;
+        font-size: 11px;
+        align-items: center;
+      }
+      .badge {
+        display: inline-block;
+        padding: 0 5px;
+        height: 18px;
+        line-height: 18px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 600;
+        margin-right: 4px;
+      }
+      .b-retx {
+        background: rgba(250, 204, 21, 0.2);
+        color: var(--yellow);
+      }
+      .b-ooo {
+        background: rgba(251, 146, 60, 0.2);
+        color: var(--amber);
+      }
+      .b-dup {
+        background: rgba(56, 189, 248, 0.2);
+        color: var(--sky);
+      }
+      .b-ka {
+        background: rgba(148, 163, 184, 0.2);
+        color: var(--muted);
+      }
+      .b-gap {
+        background: rgba(244, 63, 94, 0.25);
+        color: var(--rose);
+      }
+      @media (max-width: 980px) {
+        .inspector-grid.open {
+          grid-template-columns: 1fr;
+          height: auto;
+        }
+        .panel {
+          min-height: 220px;
+        }
       }
     </style>
   </head>
@@ -158,7 +324,10 @@
       <div class="title-group">
         <span class="brand">NetChronos</span>
         <span id="mode-pill" class="pill">loading</span>
-        <span class="pill">resolution: 1 s (finer resolutions come in week 2)</span>
+        <span id="res-pill" class="pill res">resolution: 1 s</span>
+        <span class="pill" title="Header-only offline pcap replay with synthetic /export.pcap reconstruction"
+          >synthetic replay • headers only</span
+        >
       </div>
       <div class="health-bar" id="health-bar">
         <span><span class="metric-label">parsed:</span><strong id="m-parsed">-</strong></span>
@@ -166,9 +335,13 @@
         <span><span class="metric-label">truncated:</span><strong id="m-truncated">-</strong></span>
         <span><span class="metric-label">malformed:</span><strong id="m-malformed">-</strong></span>
         <span><span class="metric-label">ring_retries:</span><strong id="m-retries">-</strong></span>
-        <span><span class="metric-label">blocks:</span><strong id="m-blocks">-</strong></span>
+        <span><span class="metric-label">flows:</span><strong id="m-flows">-</strong></span>
       </div>
       <div class="controls">
+        <button id="btn-inspect" type="button">Inspect Window</button>
+        <a id="btn-export" class="btn-link" href="/api/v1/export.pcap" download="netchronos-export.pcap"
+          >Export .pcap</a
+        >
         <button id="btn-reset" type="button">Reset Zoom</button>
       </div>
     </header>
@@ -179,14 +352,83 @@
     </div>
 
     <div class="legend">
-      <span><span class="swatch" style="background: var(--sky)"></span>Packets/s (1 s avg)</span>
-      <span><span class="swatch" style="background: var(--purple)"></span>Peak 1 ms rate (pps whisker)</span>
-      <span><span class="swatch" style="background: var(--amber)"></span>SYN/s (SYN &amp;&amp; !ACK)</span>
+      <span><span class="swatch" style="background: var(--sky)"></span>Packets/s (bucket rate)</span>
+      <span><span class="swatch" style="background: var(--purple)"></span>Peak 1 ms rate (whisker)</span>
+      <span><span class="swatch" style="background: var(--amber)"></span>SYN/s</span>
       <span><span class="swatch" style="background: var(--rose)"></span>RST/s</span>
-      <span id="status-note">Wheel to zoom at cursor • Drag to pan</span>
+      <span><span class="swatch" style="background: var(--yellow)"></span>RETX/s</span>
+      <span id="status-note">Wheel to zoom (down to 1 ms) • Drag to pan • Shift+Drag to brush Top Flows</span>
     </div>
+
+    <section id="inspector-panel" class="inspector-grid" aria-label="Flow Inspector and Packet Drilldown">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <span class="panel-title">Top Flows</span>
+            <span id="flows-window-label" class="panel-sub"></span>
+          </div>
+          <div style="display: flex; gap: 6px; align-items: center">
+            <button id="btn-clear-brush" type="button">Clear Brush</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>5-Tuple</th>
+                <th>Proto</th>
+                <th class="num" data-sort="packets">Packets</th>
+                <th class="num" data-sort="bytes">Bytes</th>
+                <th class="num" data-sort="retx">RETX</th>
+                <th class="num" data-sort="ooo">OOO</th>
+                <th class="num" data-sort="dup_acks">DUP</th>
+                <th class="num" data-sort="rsts">RST</th>
+                <th class="num" data-sort="irtt_us">iRTT</th>
+                <th class="num" data-sort="srtt_us">SRTT</th>
+              </tr>
+            </thead>
+            <tbody id="flows-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <span class="panel-title">Flow Drilldown</span>
+            <span id="drill-flow-label" class="panel-sub">Click a flow row to inspect packets</span>
+          </div>
+          <div style="display: flex; gap: 6px; align-items: center">
+            <a
+              id="btn-export-flow"
+              class="btn-link"
+              style="display: none"
+              href="#"
+              download="netchronos-flow.pcap"
+              >Export Flow .pcap</a
+            >
+            <button id="btn-load-more" type="button" style="display: none">Load More</button>
+          </div>
+        </div>
+        <div class="drill-head-row">
+          <span>Rel Time</span>
+          <span>Δt</span>
+          <span>Dir</span>
+          <span>Flags</span>
+          <span>Rel Seq</span>
+          <span>Rel Ack</span>
+          <span>Win</span>
+          <span>Payload</span>
+          <span>Markers</span>
+        </div>
+        <div id="drill-scroll" class="drill-scroll">
+          <div id="drill-spacer" class="drill-spacer">
+            <div id="drill-viewport" class="drill-viewport"></div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <script type="module" src="/app.js"></script>
   </body>
 </html>
-

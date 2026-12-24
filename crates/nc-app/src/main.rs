@@ -1,6 +1,8 @@
 //! NetChronos CLI and local HTTP server binary (`netchronos`).
 
 mod ncb1;
+mod ncp1;
+mod pcap_export;
 mod server;
 
 use crate::server::{AppState, build_router};
@@ -51,6 +53,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("bench-queries") if args.len() == 2 => match run_bench_queries(&args[1]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
             eprintln!("Usage:");
             eprintln!("  netchronos replay <file.pcap>");
@@ -59,6 +68,7 @@ fn main() -> ExitCode {
             );
             eprintln!("  netchronos bench-check <file.pcap> <truth.json>");
             eprintln!("  netchronos bench-ablation <file1.pcap> [<file2.pcap> ...]");
+            eprintln!("  netchronos bench-queries <file.pcap>");
             ExitCode::FAILURE
         }
     }
@@ -155,10 +165,7 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
             println!("UI directory: none (API-only mode)");
         }
 
-        let state = AppState {
-            snapshot: Arc::clone(&pipeline.snapshot),
-            bound_port,
-        };
+        let state = AppState::new(Arc::clone(&pipeline.snapshot), bound_port);
         let app = build_router(state, ui_dir);
 
         axum::serve(listener, app)
@@ -171,6 +178,8 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
     let _ = pipeline.wait();
     if temp_store {
         let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(store_path.with_extension("nagg"));
+        let _ = std::fs::remove_file(store_path.with_extension("nflw"));
     }
     res
 }
@@ -244,6 +253,8 @@ fn run_bench_check(pcap_path: &str, truth_path: &str) -> Result<(), String> {
     ))?;
     let snap = handle.wait()?;
     let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("nagg"));
+    let _ = std::fs::remove_file(store_path.with_extension("nflw"));
 
     if let Some(err) = &snap.error {
         return Err(format!("pipeline failed: {err}"));
@@ -410,6 +421,125 @@ fn run_bench_ablation(paths: &[String]) -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+fn run_bench_queries(pcap_path: &str) -> Result<(), String> {
+    use nc_engine::filter::FilterAst;
+    use nc_engine::rollup::RESOLUTIONS_US;
+
+    let store_path = std::env::temp_dir().join(format!(
+        "netchronos_bench_queries_{}.nchr",
+        std::process::id()
+    ));
+    let mut handle = spawn_replay_pipeline(PipelineConfig::for_replay(
+        PathBuf::from(pcap_path),
+        store_path.clone(),
+    ))?;
+    let t_ingest = Instant::now();
+    let snap = handle.wait()?;
+    let ingest_ms = t_ingest.elapsed().as_secs_f64() * 1000.0;
+    if let Some(err) = &snap.error {
+        return Err(err.clone());
+    }
+    let min_ts = snap.min_ts_us.ok_or("empty capture")?;
+    let max_ts = snap.max_ts_us.ok_or("empty capture")?;
+    let reader = snap.reader.as_ref().ok_or("missing reader")?;
+
+    println!(
+        "ingest: {} parsed pkts -> {:.1} ms ({} blocks, {} B on disk)",
+        snap.counters.parsed_ok,
+        ingest_ms,
+        snap.blocks.len(),
+        snap.bytes_on_disk
+    );
+
+    for res_us in [RESOLUTIONS_US[0], RESOLUTIONS_US[1], RESOLUTIONS_US[3]] {
+        let mut samples = Vec::with_capacity(21);
+        for _ in 0..21 {
+            let t0 = Instant::now();
+            let all = snap.pyramid.buckets_for_res(res_us).unwrap_or(&[]);
+            let window_end = (min_ts + 4_000_000).min(max_ts);
+            let s = all.partition_point(|b| b.ts_us < min_ts);
+            let e = all.partition_point(|b| b.ts_us <= window_end);
+            let frame = ncb1::encode_ncb1(&all[s..e.min(s + 4_000)], min_ts, res_us, 0, max_ts + 1)
+                .map_err(|er| er.to_string())?;
+            std::hint::black_box(frame);
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "buckets res={}us: median={:.3} ms (p95={:.3} ms)",
+            res_us,
+            samples[samples.len() / 2],
+            samples[(samples.len() * 95) / 100]
+        );
+    }
+
+    let mid_t0 = min_ts + 20_000_000;
+    let empty_flt = FilterAst::empty();
+    let retx_flt = FilterAst::parse("retransmit=true").map_err(|e| e.to_string())?;
+
+    let mut cold_ms = Vec::with_capacity(11);
+    for _ in 0..11 {
+        reader.clear_cache();
+        let t0 = Instant::now();
+        let res = reader
+            .scan_ast_cursor_with_cancel(mid_t0, max_ts, &empty_flt, None, 2_000, || false)
+            .map_err(|e| e.to_string())?;
+        let enc = ncp1::encode_ncp1(
+            &res.rows,
+            mid_t0,
+            res.has_more,
+            res.next_cursor_ts_us,
+            res.next_cursor_seq,
+            res.scanned_blocks,
+        )
+        .map_err(|e| e.to_string())?;
+        std::hint::black_box(enc);
+        cold_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    cold_ms.sort_by(f64::total_cmp);
+
+    let mut warm_ms = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let t0 = Instant::now();
+        let res = reader
+            .scan_ast_cursor_with_cancel(mid_t0, max_ts, &empty_flt, None, 2_000, || false)
+            .map_err(|e| e.to_string())?;
+        let enc = ncp1::encode_ncp1(
+            &res.rows,
+            mid_t0,
+            res.has_more,
+            res.next_cursor_ts_us,
+            res.next_cursor_seq,
+            res.scanned_blocks,
+        )
+        .map_err(|e| e.to_string())?;
+        std::hint::black_box(enc);
+        warm_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    warm_ms.sort_by(f64::total_cmp);
+
+    reader.clear_cache();
+    let t_retx_cold = Instant::now();
+    let retx_res = reader
+        .scan_ast_cursor_with_cancel(min_ts, max_ts, &retx_flt, None, 2_000, || false)
+        .map_err(|e| e.to_string())?;
+    let retx_cold_ms = t_retx_cold.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "packets(limit=2000) LRU-cold/OS-warm: median={:.3} ms | LRU-warm: median={:.3} ms | filter(retransmit=true, {} rows, {} blk)={:.3} ms",
+        cold_ms[cold_ms.len() / 2],
+        warm_ms[warm_ms.len() / 2],
+        retx_res.rows.len(),
+        retx_res.scanned_blocks,
+        retx_cold_ms
+    );
+
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("nagg"));
+    let _ = std::fs::remove_file(store_path.with_extension("nflw"));
     Ok(())
 }
 

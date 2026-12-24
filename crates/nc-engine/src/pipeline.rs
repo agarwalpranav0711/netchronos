@@ -6,8 +6,9 @@
 
 use crate::capture::PcapReader;
 use crate::flow::{FlowSummary, FlowTable};
-use crate::rollup::{Bucket1s, Rollup1s};
-use crate::store::{BlockBuilder, BlockIndexEntry, SegmentWriter};
+use crate::flow_store::FlowSegmentWriter;
+use crate::rollup::{Bucket1s, MultiResPyramid, MultiResRollup, write_nagg};
+use crate::store::{BlockBuilder, BlockIndexEntry, SegmentReader, SegmentWriter};
 use arc_swap::ArcSwap;
 use nc_parse::{LinkType, ParseCounters, ParseOutcome, TcpOpts, parse_packet_full};
 use nc_ring::{DEFAULT_RING_CAPACITY, DEFAULT_SNAPLEN, PacketSlot, channel};
@@ -57,9 +58,13 @@ pub struct StoreSnapshot {
     pub blocks: Vec<BlockIndexEntry>,
     pub bytes_on_disk: u64,
     pub buckets: Vec<Bucket1s>,
+    pub pyramid: Arc<MultiResPyramid>,
     pub active_flows: usize,
     pub flow_evictions: u64,
     pub flows: Vec<FlowSummary>,
+    pub reader: Option<Arc<SegmentReader>>,
+    pub nagg_path: Option<PathBuf>,
+    pub nflw_path: Option<PathBuf>,
     pub min_ts_us: Option<u64>,
     pub max_ts_us: Option<u64>,
     pub sealed_before_ts_us: u64,
@@ -78,9 +83,13 @@ impl Default for StoreSnapshot {
             blocks: Vec::new(),
             bytes_on_disk: 0,
             buckets: Vec::new(),
+            pyramid: Arc::new(MultiResPyramid::default()),
             active_flows: 0,
             flow_evictions: 0,
             flows: Vec::new(),
+            reader: None,
+            nagg_path: None,
+            nflw_path: None,
             min_ts_us: None,
             max_ts_us: None,
             sealed_before_ts_us: 0,
@@ -222,8 +231,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
         .spawn(move || {
             struct WriterState {
                 writer: SegmentWriter,
+                flow_writer: FlowSegmentWriter,
                 builder: BlockBuilder,
-                rollup: Rollup1s,
+                rollup: MultiResRollup,
                 flow_table: FlowTable,
                 counters: ParseCounters,
                 min_ts_us: Option<u64>,
@@ -254,6 +264,12 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                         self.max_ts_us =
                             Some(self.max_ts_us.map_or(meta.ts_us, |m| m.max(meta.ts_us)));
                         let flow = self.flow_table.process(&meta, &tcp_opts);
+                        let evicted = self.flow_table.drain_archived();
+                        if !evicted.is_empty()
+                            && let Err(e) = self.flow_writer.write_batch(&evicted)
+                        {
+                            self.writer_err = Some(e.to_string());
+                        }
                         self.rollup
                             .push(&meta, flow.derived_flags, flow.rtt_sample_us);
                         if self.builder.push(&meta, flow.flow_id, flow.derived_flags)
@@ -266,12 +282,17 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 }
             }
 
+            let nagg_path = store_path.with_extension("nagg");
+            let nflw_path = store_path.with_extension("nflw");
+
             let res: Result<(), String> = (|| {
                 let mut state = WriterState {
                     writer: SegmentWriter::create(&store_path)
                         .map_err(|e| format!("failed creating {}: {e}", store_path.display()))?,
+                    flow_writer: FlowSegmentWriter::create(&nflw_path)
+                        .map_err(|e| format!("failed creating {}: {e}", nflw_path.display()))?,
                     builder: BlockBuilder::new(),
-                    rollup: Rollup1s::new(),
+                    rollup: MultiResRollup::new(),
                     flow_table: FlowTable::new(),
                     counters: ParseCounters::default(),
                     min_ts_us: None,
@@ -288,6 +309,8 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     }
                     if state.since_publish >= 4096 {
                         state.since_publish = 0;
+                        let pyr = Arc::new(state.rollup.snapshot_pyramid());
+                        let buckets_1s = pyr.res_1s.clone();
                         snap_w.store(Arc::new(StoreSnapshot {
                             mode: "replay",
                             done: false,
@@ -297,10 +320,14 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                             ring_drops: meta_w.ring_drops.load(Ordering::Relaxed),
                             blocks: state.writer.blocks().to_vec(),
                             bytes_on_disk: state.writer.bytes_on_disk(),
-                            buckets: state.rollup.snapshot_buckets(),
+                            buckets: buckets_1s,
+                            pyramid: pyr,
                             active_flows: state.flow_table.active_flows(),
                             flow_evictions: state.flow_table.evictions(),
                             flows: Vec::new(),
+                            reader: None,
+                            nagg_path: Some(nagg_path.clone()),
+                            nflw_path: Some(nflw_path.clone()),
                             min_ts_us: state.min_ts_us,
                             max_ts_us: state.max_ts_us,
                             sealed_before_ts_us: state
@@ -332,12 +359,35 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     .sync_data()
                     .map_err(|e| format!("failed syncing store: {e}"))?;
 
+                let remaining_flows = state.flow_table.drain_active_and_archived();
+                state
+                    .flow_writer
+                    .write_batch(&remaining_flows)
+                    .map_err(|e| format!("failed flushing .nflw flows: {e}"))?;
+                state
+                    .flow_writer
+                    .finish()
+                    .map_err(|e| format!("failed sealing .nflw: {e}"))?;
+
                 let blocks = state.writer.blocks().to_vec();
                 let bytes_on_disk = state.writer.bytes_on_disk();
-                let buckets = state.rollup.finish();
+                let pyramid = state.rollup.finish();
+                write_nagg(&nagg_path, &pyramid)
+                    .map_err(|e| format!("failed writing .nagg: {e}"))?;
+                let buckets = pyramid.res_1s.clone();
+                let pyramid = Arc::new(pyramid);
                 let active_flows = state.flow_table.active_flows();
                 let flow_evictions = state.flow_table.evictions();
-                let flows = state.flow_table.snapshot_summaries();
+                let flows = if remaining_flows.len() <= 131_072 {
+                    remaining_flows
+                } else {
+                    crate::flow_store::read_nflw(&nflw_path).unwrap_or(remaining_flows)
+                };
+                let reader = if bytes_on_disk > 0 {
+                    SegmentReader::open(&store_path).ok().map(Arc::new)
+                } else {
+                    None
+                };
                 let prev_err = snap_w.load().error.clone();
                 let sealed_before_ts_us = state.max_ts_us.map_or(0, |t| t.saturating_add(1));
 
@@ -351,9 +401,13 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     blocks,
                     bytes_on_disk,
                     buckets,
+                    pyramid,
                     active_flows,
                     flow_evictions,
                     flows,
+                    reader,
+                    nagg_path: Some(nagg_path.clone()),
+                    nflw_path: Some(nflw_path.clone()),
                     min_ts_us: state.min_ts_us,
                     max_ts_us: state.max_ts_us,
                     sealed_before_ts_us,
@@ -439,6 +493,8 @@ mod tests {
         assert_eq!(block.packet_count as u64, snap.counters.parsed_ok);
 
         let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(store_path.with_extension("nagg"));
+        let _ = std::fs::remove_file(store_path.with_extension("nflw"));
     }
 
     #[test]
@@ -508,5 +564,7 @@ mod tests {
 
         let _ = std::fs::remove_file(&pcap_path);
         let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(store_path.with_extension("nagg"));
+        let _ = std::fs::remove_file(store_path.with_extension("nflw"));
     }
 }

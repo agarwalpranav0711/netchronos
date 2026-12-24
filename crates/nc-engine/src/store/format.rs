@@ -158,6 +158,7 @@ pub enum StoreError {
         col_id: u16,
         err: CodecError,
     },
+    Cancelled,
 }
 
 impl fmt::Display for StoreError {
@@ -227,6 +228,7 @@ impl fmt::Display for StoreError {
             }
             Self::MissingColumn(id) => write!(f, "missing required column {id:?}"),
             Self::Codec { col_id, err } => write!(f, "column {col_id} codec error: {err}"),
+            Self::Cancelled => write!(f, "query cancelled"),
         }
     }
 }

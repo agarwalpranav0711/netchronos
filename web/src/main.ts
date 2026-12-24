@@ -1,10 +1,70 @@
-import { BucketFetchCoordinator, fetchRange, fetchStatus, type StatusResponse } from "./api.ts";
+import {
+  BucketFetchCoordinator,
+  buildExportPcapUrl,
+  fetchFlowPackets,
+  fetchFlows,
+  fetchRange,
+  fetchStatus,
+  selectLodResolutionUs,
+  type FlowSortKey,
+  type FlowSummaryJson,
+  type StatusResponse,
+} from "./api.ts";
+import {
+  formatIpv4HostOrder,
+  packetTsUs,
+  type DecodedPackets,
+} from "./decode.ts";
 import { makeSyntheticBuckets, TimelineChart } from "./timeline.ts";
+
+const ROW_HEIGHT = 28;
+const OVERSCAN = 5;
+const MAX_DRILLDOWN_ROWS = 5_000;
+
+interface DrilldownRow {
+  relUs: number;
+  deltaUs: number;
+  dirOut: boolean;
+  flagsText: string;
+  relSeq: number;
+  relAck: number;
+  win: number;
+  payload: number;
+  derived: number;
+}
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
   if (!el) throw new Error(`Missing DOM element #${id}`);
   return el as T;
+}
+
+function formatResLabel(resUs: number): string {
+  if (resUs < 1_000_000) return `${Math.round(resUs / 1_000)} ms`;
+  return `${Math.round(resUs / 1_000_000)} s`;
+}
+
+function formatTcpFlags(flags: number): string {
+  const names: string[] = [];
+  if (flags & 0x02) names.push("SYN");
+  if (flags & 0x10) names.push("ACK");
+  if (flags & 0x01) names.push("FIN");
+  if (flags & 0x04) names.push("RST");
+  if (flags & 0x08) names.push("PSH");
+  if (flags & 0x20) names.push("URG");
+  return names.length > 0 ? names.join(",") : "-";
+}
+
+function formatDerivedBadges(derived: number): string {
+  const badges: string[] = [];
+  if (derived & 0x01) badges.push('<span class="badge b-retx">RETX</span>');
+  if (derived & 0x02) badges.push('<span class="badge b-retx">FAST_RETX</span>');
+  if (derived & 0x04) badges.push('<span class="badge b-retx">SPURIOUS</span>');
+  if (derived & 0x08) badges.push('<span class="badge b-ooo">OOO</span>');
+  if (derived & 0x10) badges.push('<span class="badge b-dup">DUP</span>');
+  if (derived & 0x20) badges.push('<span class="badge b-ka">KEEPALIVE</span>');
+  if (derived & 0x40) badges.push('<span class="badge b-gap">GAP</span>');
+  return badges.join("");
 }
 
 function updateHealthBar(st: StatusResponse): void {
@@ -17,59 +77,386 @@ function updateHealthBar(st: StatusResponse): void {
   byId("m-truncated").textContent = st.truncated.total.toLocaleString();
   byId("m-malformed").textContent = st.malformed.total.toLocaleString();
   byId("m-retries").textContent = st.ring_full_retries.toLocaleString();
-  byId("m-blocks").textContent = st.blocks.toLocaleString();
+  byId("m-flows").textContent = st.active_flows.toLocaleString();
 }
 
 async function boot(): Promise<void> {
   const canvas = byId<HTMLCanvasElement>("timeline-canvas");
   const tooltip = byId<HTMLElement>("tooltip");
   const statusNote = byId<HTMLElement>("status-note");
-  const coordinator = new BucketFetchCoordinator();
+  const resPill = byId<HTMLElement>("res-pill");
+  const inspector = byId<HTMLElement>("inspector-panel");
+  const flowsTbody = byId<HTMLElement>("flows-tbody");
+  const flowsWinLabel = byId<HTMLElement>("flows-window-label");
+  const drillFlowLabel = byId<HTMLElement>("drill-flow-label");
+  const drillScroll = byId<HTMLElement>("drill-scroll");
+  const drillSpacer = byId<HTMLElement>("drill-spacer");
+  const drillViewport = byId<HTMLElement>("drill-viewport");
+  const btnExport = byId<HTMLAnchorElement>("btn-export");
+  const btnExportFlow = byId<HTMLAnchorElement>("btn-export-flow");
+  const btnLoadMore = byId<HTMLButtonElement>("btn-load-more");
 
-  let debounceTimer: number | null = null;
-  const chart = new TimelineChart(canvas, tooltip, (fromUs, toUs, px) => {
-    if (debounceTimer !== null) {
-      window.clearTimeout(debounceTimer);
+  const coordinator = new BucketFetchCoordinator();
+  let availableRes: number[] = [1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+  let currentResUs = 100_000;
+  let captureMinUs = 0;
+  let captureMaxUs = 60_000_000;
+
+  let activeWindowFrom = 0;
+  let activeWindowTo = 60_000_000;
+  let currentFlows: FlowSummaryJson[] = [];
+  let clientSortCol = "bytes";
+  let clientSortDesc = true;
+  let selectedFlow: FlowSummaryJson | null = null;
+  let flowsController: AbortController | null = null;
+  let drillController: AbortController | null = null;
+
+  let drillRows: DrilldownRow[] = [];
+  let drillFirstTs = 0n;
+  let drillPrevTs = 0n;
+  const baseSeqByDir: [number | null, number | null] = [null, null];
+  const baseAckByDir: [number | null, number | null] = [null, null];
+  let drillHasMore = false;
+  let drillNextCursorTs = 0n;
+  let drillNextCursorSeq = 0;
+
+  const updateExportHref = (): void => {
+    btnExport.href = buildExportPcapUrl(activeWindowFrom, activeWindowTo, null);
+  };
+
+  const renderDrilldownViewport = (): void => {
+    const totalHeight = drillRows.length * ROW_HEIGHT;
+    drillSpacer.style.height = `${totalHeight}px`;
+    if (drillRows.length === 0) {
+      drillViewport.innerHTML = "";
+      return;
     }
-    debounceTimer = window.setTimeout(() => {
-      void coordinator.load(
-        fromUs,
-        toUs,
-        px,
-        (buckets) => {
-          chart.setData(buckets);
-        },
-        (err) => {
-          statusNote.textContent = `Bucket fetch error: ${String(err)}`;
-        },
-      );
-    }, 32);
+    const scrollTop = drillScroll.scrollTop;
+    const viewH = drillScroll.clientHeight || 220;
+    const startIdx = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+    const endIdx = Math.min(
+      drillRows.length,
+      Math.ceil((scrollTop + viewH) / ROW_HEIGHT) + OVERSCAN,
+    );
+    drillViewport.style.transform = `translateY(${startIdx * ROW_HEIGHT}px)`;
+
+    let html = "";
+    for (let i = startIdx; i < endIdx; i++) {
+      const r = drillRows[i]!;
+      const relStr = `+${(r.relUs / 1_000_000).toFixed(6)}s`;
+      const deltaStr = r.deltaUs >= 1_000 ? `${(r.deltaUs / 1_000).toFixed(2)}ms` : `${r.deltaUs}us`;
+      const dirArrow = r.dirOut ? "→" : "←";
+      html +=
+        `<div class="drill-row">` +
+        `<span>${relStr}</span>` +
+        `<span style="color:#94a3b8">${deltaStr}</span>` +
+        `<span style="color:${r.dirOut ? "#38bdf8" : "#2dd4bf"}">${dirArrow}</span>` +
+        `<span>${r.flagsText}</span>` +
+        `<span>+${r.relSeq.toLocaleString()}</span>` +
+        `<span>+${r.relAck.toLocaleString()}</span>` +
+        `<span>${r.win}</span>` +
+        `<span>${r.payload}B</span>` +
+        `<span>${formatDerivedBadges(r.derived)}</span>` +
+        `</div>`;
+    }
+    drillViewport.innerHTML = html;
+  };
+
+  drillScroll.addEventListener("scroll", () => {
+    renderDrilldownViewport();
   });
 
-  // Expose minimal benchmark handle on window for headless/console rAF measurement
+  const appendPacketChunk = (flow: FlowSummaryJson, pkts: DecodedPackets): void => {
+    for (let i = 0; i < pkts.count && drillRows.length < MAX_DRILLDOWN_ROWS; i++) {
+      const ts = packetTsUs(pkts, i);
+      if (drillRows.length === 0) {
+        drillFirstTs = ts;
+        drillPrevTs = ts;
+      }
+      const srcStr = formatIpv4HostOrder(pkts.srcIp[i] ?? 0);
+      const sport = pkts.srcPort[i] ?? 0;
+      const dirOut = srcStr === flow.src_ip && sport === flow.src_port;
+      const dirIdx: 0 | 1 = dirOut ? 0 : 1;
+      const rawSeq = pkts.seq[i] ?? 0;
+      const rawAck = pkts.ack[i] ?? 0;
+      if (baseSeqByDir[dirIdx] === null) baseSeqByDir[dirIdx] = rawSeq;
+      if (baseAckByDir[dirIdx] === null) baseAckByDir[dirIdx] = rawAck;
+
+      const relSeq = (rawSeq - (baseSeqByDir[dirIdx] ?? 0)) >>> 0;
+      const relAck = (rawAck - (baseAckByDir[dirIdx] ?? 0)) >>> 0;
+      const relUs = Number(ts - drillFirstTs);
+      const deltaUs = Number(ts - drillPrevTs);
+      drillPrevTs = ts;
+
+      drillRows.push({
+        relUs,
+        deltaUs,
+        dirOut,
+        flagsText: formatTcpFlags(pkts.tcpFlags[i] ?? 0),
+        relSeq,
+        relAck,
+        win: pkts.window[i] ?? 0,
+        payload: pkts.payloadLen[i] ?? 0,
+        derived: pkts.derivedFlags[i] ?? 0,
+      });
+    }
+    drillHasMore = pkts.hasMore && drillRows.length < MAX_DRILLDOWN_ROWS;
+    drillNextCursorTs = pkts.nextCursorTsUs;
+    drillNextCursorSeq = pkts.nextCursorSeq;
+    btnLoadMore.style.display = drillHasMore ? "inline-flex" : "none";
+    drillFlowLabel.textContent =
+      `#${flow.flow_id} ${flow.src_ip}:${flow.src_port} ↔ ${flow.dst_ip}:${flow.dst_port} [${flow.proto_name}] • ${drillRows.length} rows`;
+    renderDrilldownViewport();
+  };
+
+  const openFlowDrilldown = async (flow: FlowSummaryJson, append = false): Promise<void> => {
+    selectedFlow = flow;
+    if (drillController) drillController.abort();
+    drillController = new AbortController();
+
+    if (!append) {
+      drillRows = [];
+      baseSeqByDir[0] = null;
+      baseSeqByDir[1] = null;
+      baseAckByDir[0] = null;
+      baseAckByDir[1] = null;
+      drillScroll.scrollTop = 0;
+      drillFlowLabel.textContent = `Loading flow #${flow.flow_id}...`;
+      btnExportFlow.href = buildExportPcapUrl(activeWindowFrom, activeWindowTo, flow.flow_id);
+      btnExportFlow.style.display = "inline-flex";
+      btnLoadMore.style.display = "none";
+    }
+
+    try {
+      const pkts = await fetchFlowPackets(
+        flow.flow_id,
+        activeWindowFrom,
+        activeWindowTo,
+        1_000,
+        append ? drillNextCursorTs : undefined,
+        append ? drillNextCursorSeq : undefined,
+        drillController.signal,
+      );
+      appendPacketChunk(flow, pkts);
+      renderFlowsTable();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      drillFlowLabel.textContent = `Drilldown error: ${String(err)}`;
+    }
+  };
+
+  btnLoadMore.addEventListener("click", () => {
+    if (selectedFlow && drillHasMore) {
+      void openFlowDrilldown(selectedFlow, true);
+    }
+  });
+
+  const renderFlowsTable = (): void => {
+    const sorted = [...currentFlows].sort((a, b) => {
+      const val = (f: FlowSummaryJson): number => {
+        switch (clientSortCol) {
+          case "packets":
+            return f.packets;
+          case "retx":
+            return f.retx;
+          case "ooo":
+            return f.ooo;
+          case "dup_acks":
+            return f.dup_acks;
+          case "rsts":
+            return f.rsts;
+          case "irtt_us":
+            return f.irtt_us ?? -1;
+          case "srtt_us":
+            return f.srtt_us ?? -1;
+          default:
+            return f.bytes;
+        }
+      };
+      return clientSortDesc ? val(b) - val(a) : val(a) - val(b);
+    });
+
+    let html = "";
+    for (const f of sorted) {
+      const isSel = selectedFlow?.flow_id === f.flow_id;
+      const irtt = f.irtt_us !== null ? `${f.irtt_us}us` : "-";
+      const srtt = f.srtt_us !== null ? `${Math.round(f.srtt_us)}us` : "-";
+      html +=
+        `<tr class="flow-row${isSel ? " selected" : ""}" data-flow-id="${f.flow_id}">` +
+        `<td>${f.src_ip}:${f.src_port} ↔ ${f.dst_ip}:${f.dst_port}</td>` +
+        `<td>${f.proto_name}</td>` +
+        `<td class="num">${f.packets.toLocaleString()}</td>` +
+        `<td class="num">${f.bytes.toLocaleString()}</td>` +
+        `<td class="num" style="color:${f.retx > 0 ? "#facc15" : "inherit"}">${f.retx}</td>` +
+        `<td class="num">${f.ooo}</td>` +
+        `<td class="num">${f.dup_acks}</td>` +
+        `<td class="num" style="color:${f.rsts > 0 ? "#f43f5e" : "inherit"}">${f.rsts}</td>` +
+        `<td class="num">${irtt}</td>` +
+        `<td class="num">${srtt}</td>` +
+        `</tr>`;
+    }
+    flowsTbody.innerHTML = html;
+  };
+
+  flowsTbody.addEventListener("click", (e) => {
+    const tr = (e.target as HTMLElement).closest<HTMLTableRowElement>("tr[data-flow-id]");
+    if (!tr) return;
+    const fid = Number(tr.dataset["flowId"]);
+    const flow = currentFlows.find((f) => f.flow_id === fid);
+    if (flow) {
+      void openFlowDrilldown(flow, false);
+    }
+  });
+
+  document.querySelectorAll<HTMLTableCellElement>("th[data-sort]").forEach((th) => {
+    th.addEventListener("click", () => {
+      const col = th.dataset["sort"] ?? "bytes";
+      if (clientSortCol === col) {
+        clientSortDesc = !clientSortDesc;
+      } else {
+        clientSortCol = col;
+        clientSortDesc = true;
+      }
+      if (col === "bytes" || col === "packets" || col === "retx") {
+        void loadTopFlows(activeWindowFrom, activeWindowTo, col as FlowSortKey);
+      } else {
+        renderFlowsTable();
+      }
+    });
+  });
+
+  const loadTopFlows = async (
+    fromUs: number,
+    toUs: number,
+    sort: FlowSortKey = "bytes",
+  ): Promise<void> => {
+    activeWindowFrom = Math.max(0, Math.floor(fromUs));
+    activeWindowTo = Math.max(activeWindowFrom, Math.ceil(toUs));
+    updateExportHref();
+    inspector.classList.add("open");
+    const rel0 = ((activeWindowFrom - captureMinUs) / 1_000_000).toFixed(2);
+    const rel1 = ((activeWindowTo - captureMinUs) / 1_000_000).toFixed(2);
+    flowsWinLabel.textContent = `[+${rel0}s .. +${rel1}s]`;
+
+    if (flowsController) flowsController.abort();
+    flowsController = new AbortController();
+    try {
+      const resp = await fetchFlows(
+        activeWindowFrom,
+        activeWindowTo,
+        sort,
+        200,
+        "",
+        flowsController.signal,
+      );
+      currentFlows = resp.flows;
+      renderFlowsTable();
+      if (currentFlows.length > 0 && selectedFlow === null) {
+        void openFlowDrilldown(currentFlows[0]!, false);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      statusNote.textContent = `Flows fetch error: ${String(err)}`;
+    }
+  };
+
+  let debounceTimer: number | null = null;
+  const chart = new TimelineChart(
+    canvas,
+    tooltip,
+    (fromUs, toUs, px) => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        currentResUs = selectLodResolutionUs(toUs - fromUs, px, currentResUs, availableRes);
+        resPill.textContent = `resolution: ${formatResLabel(currentResUs)}`;
+        void coordinator.load(
+          fromUs,
+          toUs,
+          px,
+          currentResUs,
+          (fallback) => chart.setData(fallback),
+          (buckets) => {
+            resPill.textContent = `resolution: ${formatResLabel(Number(buckets.resUs))}`;
+            chart.setData(buckets);
+          },
+          (err) => {
+            statusNote.textContent = `Bucket fetch error: ${String(err)}`;
+          },
+        );
+      }, 45);
+    },
+    (brush0, brush1) => {
+      selectedFlow = null;
+      void loadTopFlows(brush0, brush1, "bytes");
+    },
+  );
+
+  // Expose minimal debug/benchmark handle on window for Playwright & headless measurement
   (
     window as unknown as {
-      __ncTimeline?: { chart: TimelineChart; makeSyntheticBuckets: typeof makeSyntheticBuckets };
+      __ncTimeline?: {
+        chart: TimelineChart;
+        makeSyntheticBuckets: typeof makeSyntheticBuckets;
+        openFlowInspector: () => Promise<void>;
+      };
     }
-  ).__ncTimeline = { chart, makeSyntheticBuckets };
+  ).__ncTimeline = {
+    chart,
+    makeSyntheticBuckets,
+    openFlowInspector: async () => {
+      const { fromUs, toUs } = chart.getViewRange();
+      await loadTopFlows(fromUs, toUs, "bytes");
+    },
+  };
 
   byId<HTMLButtonElement>("btn-reset").addEventListener("click", () => {
     chart.resetZoom();
+  });
+  byId<HTMLButtonElement>("btn-inspect").addEventListener("click", () => {
+    const { fromUs, toUs } = chart.getViewRange();
+    void loadTopFlows(fromUs, toUs, "bytes");
+  });
+  byId<HTMLButtonElement>("btn-clear-brush").addEventListener("click", () => {
+    chart.setBrushRange(null, null);
+    selectedFlow = null;
+    inspector.classList.remove("open");
   });
 
   const pollUntilDone = async (): Promise<void> => {
     for (let attempt = 0; attempt < 60; attempt++) {
       const [st, range] = await Promise.all([fetchStatus(), fetchRange()]);
       updateHealthBar(st);
+      if (range.resolutions_us.length > 0) {
+        availableRes = range.resolutions_us;
+      }
       if (range.min_ts_us !== null && range.max_ts_us !== null) {
+        captureMinUs = range.min_ts_us;
+        captureMaxUs = range.max_ts_us;
         if (attempt === 0 || !st.done) {
           chart.setCaptureBounds(range.min_ts_us, range.max_ts_us);
+          activeWindowFrom = range.min_ts_us;
+          activeWindowTo = range.max_ts_us;
+          updateExportHref();
         }
+        const px = chart.plotWidth();
+        currentResUs = selectLodResolutionUs(
+          range.max_ts_us - range.min_ts_us,
+          px,
+          currentResUs,
+          availableRes,
+        );
         await coordinator.load(
           range.min_ts_us,
           range.max_ts_us,
-          chart.plotWidth(),
-          (buckets) => chart.setData(buckets),
+          px,
+          currentResUs,
+          (fallback) => chart.setData(fallback),
+          (buckets) => {
+            resPill.textContent = `resolution: ${formatResLabel(Number(buckets.resUs))}`;
+            chart.setData(buckets);
+          },
           (err) => {
             statusNote.textContent = `Bucket fetch error: ${String(err)}`;
           },
@@ -91,4 +478,3 @@ void boot().catch((err) => {
     note.textContent = `Startup error: ${String(err)}`;
   }
 });
-

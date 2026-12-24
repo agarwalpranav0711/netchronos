@@ -6,8 +6,8 @@ pub mod reader;
 
 pub use format::{BlockIndexEntry, ColId, StoreError};
 pub use reader::{
-    ColumnBlock, QueryFilter, RecoveryReport, ScannedRow, SegmentReader, find_blocks_range,
-    recover_and_seal_segment,
+    ColumnBlock, CursorScanResult, CursorScanRow, QueryFilter, RecoveryReport, ScannedRow,
+    SegmentReader, find_blocks_range, recover_and_seal_segment,
 };
 
 use crate::store::codec::{

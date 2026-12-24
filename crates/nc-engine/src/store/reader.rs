@@ -1,5 +1,6 @@
 //! Positional `.nchr` v1 reader with 128 MiB column LRU cache, skew-safe index, late materialization, and crash recovery.
 
+use crate::filter::{FilterAst, FilterClause, ip_matches};
 use crate::store::codec::{decode_ts_u64, decode_u8, decode_u16, decode_u32, decompress_if_needed};
 use crate::store::format::{
     BLOCK_PREAMBLE_LEN, BlockIndexEntry, BlockPreamble, COL_DIR_ENTRY_LEN, ColId, ColumnDirEntry,
@@ -272,6 +273,21 @@ pub struct ScannedRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorScanRow {
+    pub global_seq: u32,
+    pub row: ScannedRow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorScanResult {
+    pub rows: Vec<CursorScanRow>,
+    pub has_more: bool,
+    pub next_cursor_ts_us: u64,
+    pub next_cursor_seq: u32,
+    pub scanned_blocks: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub recovered_blocks: usize,
     pub total_packets: u64,
@@ -297,8 +313,19 @@ pub struct SegmentReader {
     file_len: u64,
     header: FileHeader,
     blocks: Vec<BlockIndexEntry>,
+    block_row_offsets: Vec<u32>,
     is_monotonic: bool,
     cache: Mutex<LruColumnCache>,
+}
+
+impl std::fmt::Debug for SegmentReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentReader")
+            .field("file_len", &self.file_len)
+            .field("blocks", &self.blocks.len())
+            .field("is_monotonic", &self.is_monotonic)
+            .finish()
+    }
 }
 
 impl SegmentReader {
@@ -321,11 +348,19 @@ impl SegmentReader {
             (scanned, mono)
         };
 
+        let mut block_row_offsets = Vec::with_capacity(blocks.len());
+        let mut acc = 0u32;
+        for b in &blocks {
+            block_row_offsets.push(acc);
+            acc = acc.saturating_add(b.packet_count);
+        }
+
         Ok(Self {
             file,
             file_len,
             header,
             blocks,
+            block_row_offsets,
             is_monotonic,
             cache: Mutex::new(LruColumnCache::new(DEFAULT_CACHE_CAPACITY_BYTES)),
         })
@@ -777,6 +812,239 @@ impl SegmentReader {
             }
         }
         Ok(())
+    }
+
+    /// Scans `[t0, t1]` matching a parsed [`FilterAst`] with keyset pagination and cooperative cancellation.
+    pub fn scan_ast_cursor_with_cancel<F: FnMut() -> bool>(
+        &self,
+        t0: u64,
+        t1: u64,
+        filter: &FilterAst,
+        cursor: Option<(u64, u32)>,
+        limit: usize,
+        mut is_cancelled: F,
+    ) -> Result<CursorScanResult, StoreError> {
+        if limit == 0 || t0 > t1 {
+            return Ok(CursorScanResult {
+                rows: Vec::new(),
+                has_more: false,
+                next_cursor_ts_us: 0,
+                next_cursor_seq: 0,
+                scanned_blocks: 0,
+            });
+        }
+
+        let eff_t0 = match cursor {
+            Some((cts, _)) if self.is_monotonic => t0.max(cts),
+            _ => t0,
+        };
+        let cand_range = find_blocks_range(&self.blocks, eff_t0, t1);
+        let target_take = limit.saturating_add(1);
+        let mut rows = Vec::with_capacity(limit.min(4_096));
+        let mut scanned_blocks = 0u64;
+        let mut mask = [0u64; MAX_BLOCK_ROWS / 64];
+
+        'blocks: for block_idx in cand_range {
+            if is_cancelled() {
+                return Err(StoreError::Cancelled);
+            }
+            let entry = &self.blocks[block_idx];
+            if entry.ts_max < eff_t0 || entry.ts_min > t1 || !filter.block_might_match(entry) {
+                continue;
+            }
+            scanned_blocks = scanned_blocks.saturating_add(1);
+
+            let (_preamble, dirs) =
+                read_and_validate_block_header(&self.file, self.file_len, entry.block_offset)?;
+            let count = entry.packet_count as usize;
+            let words = count.div_ceil(64);
+            let row_base = self.block_row_offsets.get(block_idx).copied().unwrap_or(0);
+            mask[..words].fill(0);
+
+            let ts_col = self.load_col(block_idx, entry, &dirs, ColId::TsUs)?;
+            let ts_slice = ts_col.as_u64()?;
+            let mut any_hit = false;
+            for (i, &t) in ts_slice.iter().enumerate() {
+                let gseq = row_base.saturating_add(i as u32);
+                let after_cursor = match cursor {
+                    Some((cts, cseq)) => t > cts || (t == cts && gseq > cseq),
+                    None => true,
+                };
+                if t >= t0 && t <= t1 && after_cursor {
+                    mask[i >> 6] |= 1u64 << (i & 63);
+                    any_hit = true;
+                }
+            }
+            if !any_hit {
+                continue;
+            }
+
+            for clause in &filter.clauses {
+                let kept = match *clause {
+                    FilterClause::IpEither(net, pfx) => {
+                        let sip_c = self.load_col(block_idx, entry, &dirs, ColId::SrcIp)?;
+                        let dip_c = self.load_col(block_idx, entry, &dirs, ColId::DstIp)?;
+                        let sip = sip_c.as_u32()?;
+                        let dip = dip_c.as_u32()?;
+                        filter_mask(&mut mask[..words], |r| {
+                            ip_matches(sip[r], net, pfx) || ip_matches(dip[r], net, pfx)
+                        })
+                    }
+                    FilterClause::SrcIp(net, pfx) => {
+                        let sip_c = self.load_col(block_idx, entry, &dirs, ColId::SrcIp)?;
+                        let sip = sip_c.as_u32()?;
+                        filter_mask(&mut mask[..words], |r| ip_matches(sip[r], net, pfx))
+                    }
+                    FilterClause::DstIp(net, pfx) => {
+                        let dip_c = self.load_col(block_idx, entry, &dirs, ColId::DstIp)?;
+                        let dip = dip_c.as_u32()?;
+                        filter_mask(&mut mask[..words], |r| ip_matches(dip[r], net, pfx))
+                    }
+                    FilterClause::PortEither(lo, hi) => {
+                        let sp_c = self.load_col(block_idx, entry, &dirs, ColId::SrcPort)?;
+                        let dp_c = self.load_col(block_idx, entry, &dirs, ColId::DstPort)?;
+                        let sp = sp_c.as_u16()?;
+                        let dp = dp_c.as_u16()?;
+                        filter_mask(&mut mask[..words], |r| {
+                            (sp[r] >= lo && sp[r] <= hi) || (dp[r] >= lo && dp[r] <= hi)
+                        })
+                    }
+                    FilterClause::SrcPort(lo, hi) => {
+                        let sp_c = self.load_col(block_idx, entry, &dirs, ColId::SrcPort)?;
+                        let sp = sp_c.as_u16()?;
+                        filter_mask(&mut mask[..words], |r| sp[r] >= lo && sp[r] <= hi)
+                    }
+                    FilterClause::DstPort(lo, hi) => {
+                        let dp_c = self.load_col(block_idx, entry, &dirs, ColId::DstPort)?;
+                        let dp = dp_c.as_u16()?;
+                        filter_mask(&mut mask[..words], |r| dp[r] >= lo && dp[r] <= hi)
+                    }
+                    FilterClause::Proto(p) => {
+                        let pr_c = self.load_col(block_idx, entry, &dirs, ColId::Proto)?;
+                        let pr = pr_c.as_u8()?;
+                        filter_mask(&mut mask[..words], |r| pr[r] == p)
+                    }
+                    FilterClause::TcpFlagsAll(need) => {
+                        let fl_c = self.load_col(block_idx, entry, &dirs, ColId::TcpFlags)?;
+                        let fl = fl_c.as_u8()?;
+                        filter_mask(&mut mask[..words], |r| (fl[r] & need) == need)
+                    }
+                    FilterClause::Retransmit(want) => {
+                        let df_c = self.load_col(block_idx, entry, &dirs, ColId::DerivedFlags)?;
+                        let df = df_c.as_u8()?;
+                        filter_mask(&mut mask[..words], |r| {
+                            ((df[r] & crate::flow::derived_flags::ANY_RETX_MASK) != 0) == want
+                        })
+                    }
+                    FilterClause::FlowId(want_id) => {
+                        let fi_c = self.load_col(block_idx, entry, &dirs, ColId::FlowId)?;
+                        let fi = fi_c.as_u32()?;
+                        filter_mask(&mut mask[..words], |r| fi[r] == want_id)
+                    }
+                };
+                if !kept {
+                    continue 'blocks;
+                }
+            }
+
+            if is_cancelled() {
+                return Err(StoreError::Cancelled);
+            }
+
+            let wire_len_c = self.load_col(block_idx, entry, &dirs, ColId::WireLen)?;
+            let payload_len_c = self.load_col(block_idx, entry, &dirs, ColId::PayloadLen)?;
+            let src_ip_c = self.load_col(block_idx, entry, &dirs, ColId::SrcIp)?;
+            let dst_ip_c = self.load_col(block_idx, entry, &dirs, ColId::DstIp)?;
+            let seq_c = self.load_col(block_idx, entry, &dirs, ColId::Seq)?;
+            let ack_c = self.load_col(block_idx, entry, &dirs, ColId::Ack)?;
+            let flow_id_c = self.load_col(block_idx, entry, &dirs, ColId::FlowId)?;
+            let src_port_c = self.load_col(block_idx, entry, &dirs, ColId::SrcPort)?;
+            let dst_port_c = self.load_col(block_idx, entry, &dirs, ColId::DstPort)?;
+            let window_c = self.load_col(block_idx, entry, &dirs, ColId::Window)?;
+            let cap_len_c = self.load_col(block_idx, entry, &dirs, ColId::CapLen)?;
+            let proto_c = self.load_col(block_idx, entry, &dirs, ColId::Proto)?;
+            let tcp_flags_c = self.load_col(block_idx, entry, &dirs, ColId::TcpFlags)?;
+            let meta_flags_c = self.load_col(block_idx, entry, &dirs, ColId::MetaFlags)?;
+            let derived_flags_c = self.load_col(block_idx, entry, &dirs, ColId::DerivedFlags)?;
+            let ttl_c = self.load_col(block_idx, entry, &dirs, ColId::Ttl)?;
+            let dns_rcode_c = self.load_col(block_idx, entry, &dirs, ColId::DnsRcode)?;
+
+            let wl = wire_len_c.as_u32()?;
+            let pl = payload_len_c.as_u32()?;
+            let sip = src_ip_c.as_u32()?;
+            let dip = dst_ip_c.as_u32()?;
+            let seq = seq_c.as_u32()?;
+            let ack = ack_c.as_u32()?;
+            let fid = flow_id_c.as_u32()?;
+            let sp = src_port_c.as_u16()?;
+            let dp = dst_port_c.as_u16()?;
+            let win = window_c.as_u16()?;
+            let cl = cap_len_c.as_u16()?;
+            let pr = proto_c.as_u8()?;
+            let fl = tcp_flags_c.as_u8()?;
+            let mf = meta_flags_c.as_u8()?;
+            let df = derived_flags_c.as_u8()?;
+            let ttl = ttl_c.as_u8()?;
+            let rcode = dns_rcode_c.as_u8()?;
+
+            for (w_idx, &word) in mask[..words].iter().enumerate() {
+                let mut m = word;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    let r = (w_idx << 6) + b;
+                    rows.push(CursorScanRow {
+                        global_seq: row_base.saturating_add(r as u32),
+                        row: ScannedRow {
+                            meta: PacketMeta {
+                                ts_us: ts_slice[r],
+                                wire_len: wl[r],
+                                payload_len: pl[r],
+                                src_ip: sip[r],
+                                dst_ip: dip[r],
+                                seq: seq[r],
+                                ack: ack[r],
+                                cap_len: cl[r],
+                                src_port: sp[r],
+                                dst_port: dp[r],
+                                window: win[r],
+                                vlan_id: 0,
+                                proto: pr[r],
+                                tcp_flags: fl[r],
+                                ttl: ttl[r],
+                                meta_flags: mf[r],
+                                dns_rcode: rcode[r],
+                                ip_flags: 0,
+                            },
+                            flow_id: fid[r],
+                            derived_flags: df[r],
+                        },
+                    });
+                    if rows.len() >= target_take {
+                        break 'blocks;
+                    }
+                    m &= m - 1;
+                }
+            }
+        }
+
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.truncate(limit);
+        }
+        let (next_cursor_ts_us, next_cursor_seq) = if has_more {
+            rows.last()
+                .map_or((0, 0), |last| (last.row.meta.ts_us, last.global_seq))
+        } else {
+            (0, 0)
+        };
+
+        Ok(CursorScanResult {
+            rows,
+            has_more,
+            next_cursor_ts_us,
+            next_cursor_seq,
+            scanned_blocks,
+        })
     }
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Chromium CDP interaction smoke test for NetChronos Day-7+ UI.
- * Launches zero external npm dependencies (uses Node 22 built-in fetch + WebSocket).
+ * Chromium CDP interactive Week-2 smoke + perf test for NetChronos (`1 ms` zoom,
+ * Shift+drag brush -> Top Flows -> Virtualized Flow Drilldown -> .pcap export + 4k-bucket rAF).
  *
  * Usage: node scripts/ui_smoke_test.mjs <server_url> <cdp_port> <out_png_path>
  */
@@ -70,7 +70,7 @@ await cdp("Runtime.enable");
 await cdp("Log.enable");
 await cdp("Emulation.setDeviceMetricsOverride", {
   width: 1280,
-  height: 760,
+  height: 820,
   deviceScaleFactor: 1.5,
   mobile: false,
 });
@@ -91,14 +91,13 @@ const rect = JSON.parse(
   })())`),
 );
 
-const plotLeft = rect.left + 58;
-const plotWidth = rect.width - 58 - 18;
-const yMid = Math.round(rect.top + rect.height * 0.45);
-// t=+20s inside [0, 61s] -> u ~= 20/61 ~= 0.328; t=+40s -> u ~= 40/61 ~= 0.656
+const plotLeft = rect.left + 74;
+const plotWidth = rect.width - 74 - 18;
+const yMid = Math.round(rect.top + rect.height * 0.40);
 const x20s = Math.round(plotLeft + plotWidth * (20 / 61));
 const x40s = Math.round(plotLeft + plotWidth * (40 / 61));
 
-// 1) Hover over 20s vs 40s and assert tooltip changes cleanly
+// 1) Hover over +20s vs +40s and assert tooltip updates cleanly
 await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: x20s, y: yMid });
 await new Promise((r) => setTimeout(r, 80));
 const tt20 = String(await evalJs(`document.getElementById("tooltip")?.innerText || ""`));
@@ -107,64 +106,145 @@ await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: x40s, y: yMid });
 await new Promise((r) => setTimeout(r, 80));
 const tt40 = String(await evalJs(`document.getElementById("tooltip")?.innerText || ""`));
 
-assert.ok(tt20.includes("packets/s"), `Expected tooltip content at +20s, got: ${tt20}`);
-assert.ok(tt40.includes("SYN/s"), `Expected tooltip content at +40s, got: ${tt40}`);
-assert.notEqual(tt20, tt40, "Tooltip text did not change when hovering between +20s and +40s");
+assert.ok(tt20.includes("packets:"), `Expected tooltip at +20s, got: ${tt20}`);
+assert.ok(tt40.includes("SYN/RST/RTX:"), `Expected SYN/RST/RTX line at +40s, got: ${tt40}`);
+assert.notEqual(tt20, tt40, "Tooltip did not change across +20s and +40s");
 
-// 2) Wheel-zoom centered at the +20s microburst
+// 2) Wheel-zoom deep at +20s microburst until resolution switches to 1 ms
 await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: x20s, y: yMid });
-for (let step = 0; step < 5; step++) {
+let resAtZoom = "";
+for (let step = 0; step < 24; step++) {
   await cdp("Input.dispatchMouseEvent", {
     type: "mouseWheel",
     x: x20s,
     y: yMid,
     deltaX: 0,
-    deltaY: -180,
+    deltaY: -220,
   });
-  await new Promise((r) => setTimeout(r, 40));
+  await new Promise((r) => setTimeout(r, 35));
+  if (step % 4 === 3) {
+    await new Promise((r) => setTimeout(r, 120));
+    resAtZoom = String(await evalJs(`document.getElementById("res-pill")?.textContent || ""`));
+    if (resAtZoom.includes("1 ms")) break;
+  }
 }
 await new Promise((r) => setTimeout(r, 180));
+resAtZoom = String(await evalJs(`document.getElementById("res-pill")?.textContent || ""`));
+assert.ok(resAtZoom.includes("1 ms"), `Expected LOD to reach 1 ms, got: ${resAtZoom}`);
 const ttZoomed = String(await evalJs(`document.getElementById("tooltip")?.innerText || ""`));
 
-// 3) Drag-pan horizontally and verify tooltip updates to a different time bucket
+// 3) Drag-pan at 1 ms zoom and verify view shifts
+await cdp("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", x: x20s, y: yMid, clickCount: 1 });
+await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", x: x20s + 140, y: yMid });
+await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", x: x20s + 140, y: yMid, clickCount: 1 });
+await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: x20s, y: yMid });
+await new Promise((r) => setTimeout(r, 180));
+const ttAfterPan = String(await evalJs(`document.getElementById("tooltip")?.innerText || ""`));
+assert.notEqual(ttAfterPan, ttZoomed, "Tooltip did not shift after drag-pan");
+
+// 4) Reset zoom and Shift+drag brush across SYN burst (+34s .. +44s)
+await evalJs(`document.getElementById("btn-reset").click()`);
+await new Promise((r) => setTimeout(r, 220));
+const x34s = Math.round(plotLeft + plotWidth * (34 / 61));
+const x44s = Math.round(plotLeft + plotWidth * (44 / 61));
+
 await cdp("Input.dispatchMouseEvent", {
   type: "mousePressed",
   button: "left",
-  x: x20s,
+  x: x34s,
   y: yMid,
   clickCount: 1,
+  modifiers: 8, // Shift
 });
 await cdp("Input.dispatchMouseEvent", {
   type: "mouseMoved",
   button: "left",
-  x: x20s + 160,
+  x: x44s,
   y: yMid,
+  modifiers: 8,
 });
 await cdp("Input.dispatchMouseEvent", {
   type: "mouseReleased",
   button: "left",
-  x: x20s + 160,
+  x: x44s,
   y: yMid,
   clickCount: 1,
+  modifiers: 8,
 });
-// Move pointer back to original screen x to verify view shifted under cursor
-await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: x20s, y: yMid });
-await new Promise((r) => setTimeout(r, 180));
-const ttAfterPan = String(await evalJs(`document.getElementById("tooltip")?.innerText || ""`));
-assert.notEqual(ttAfterPan, ttZoomed, "Tooltip should shift to earlier time bucket after drag-pan");
 
+for (let i = 0; i < 40; i++) {
+  const nFlows = Number(await evalJs(`document.querySelectorAll("#flows-tbody tr").length`));
+  if (nFlows > 0) break;
+  await new Promise((r) => setTimeout(r, 80));
+}
+const flowCount = Number(await evalJs(`document.querySelectorAll("#flows-tbody tr").length`));
+assert.ok(flowCount > 0, `Expected Top Flows rows after Shift+drag brush, got ${flowCount}`);
+
+for (let i = 0; i < 40; i++) {
+  const nDrill = Number(await evalJs(`document.querySelectorAll("#drill-viewport .drill-row").length`));
+  if (nDrill > 0) break;
+  await new Promise((r) => setTimeout(r, 80));
+}
+const drillVisibleCount = Number(await evalJs(`document.querySelectorAll("#drill-viewport .drill-row").length`));
+assert.ok(drillVisibleCount > 0, `Expected virtualized Flow Drilldown rows, got ${drillVisibleCount}`);
+
+// 5) Verify export.pcap starts with classic little-endian pcap magic (0xd4 0xc3 0xb2 0xa1)
+const exportHref = String(await evalJs(`document.getElementById("btn-export")?.getAttribute("href") || ""`));
+assert.ok(exportHref.startsWith("/api/v1/export.pcap"), `Bad export href: ${exportHref}`);
+const magicCheck = await evalJs(`(async () => {
+  const r = await fetch(${JSON.stringify(exportHref + "&limit=50")});
+  if (!r.ok) return { ok: false, status: r.status };
+  const ab = await r.arrayBuffer();
+  const u = new Uint8Array(ab);
+  return {
+    ok: u.length >= 24 && u[0] === 0xd4 && u[1] === 0xc3 && u[2] === 0xb2 && u[3] === 0xa1,
+    bytes: u.length,
+    magicHex: Array.from(u.slice(0, 4)).map(b => b.toString(16).padStart(2, '0')).join('')
+  };
+})()`);
+assert.ok(magicCheck.ok, `Exported pcap magic invalid: ${JSON.stringify(magicCheck)}`);
+
+// Capture interactive Inspector + Timeline screenshot before synthetic perf bench alters data
 const shot = await cdp("Page.captureScreenshot", { format: "png" });
 writeFileSync(outPng, Buffer.from(shot.data, "base64"));
+
+// 6) Measure 200-frame rAF draw time median & p99 at ~4,000 buckets inside real Chrome rAF
+const perf4k = await evalJs(`(async () => {
+  const h = window.__ncTimeline;
+  const b4k = h.makeSyntheticBuckets(4000);
+  h.chart.setCaptureBounds(Number(b4k.baseTsUs), Number(b4k.baseTsUs) + 3999 * 1000000);
+  h.chart.setData(b4k);
+  const times = [];
+  for (let i = 0; i < 200; i++) {
+    await new Promise(resolve => requestAnimationFrame(() => {
+      const t0 = performance.now();
+      h.chart.drawFrame();
+      const t1 = performance.now();
+      times.push(t1 - t0);
+      resolve();
+    }));
+  }
+  times.sort((a, b) => a - b);
+  return {
+    frames: times.length,
+    medianMs: times[Math.floor(times.length / 2)],
+    p99Ms: times[Math.floor((times.length - 1) * 0.99)],
+    maxMs: times[times.length - 1],
+  };
+})()`);
 
 assert.equal(consoleErrors.length, 0, `Unexpected console errors: ${consoleErrors.join("; ")}`);
 
 console.log(
   JSON.stringify({
     ok: true,
+    resAtZoom,
     tt20_firstLine: tt20.split("\n")[0],
     tt40_firstLine: tt40.split("\n")[0],
-    ttZoomed_firstLine: ttZoomed.split("\n")[0],
-    ttAfterPan_firstLine: ttAfterPan.split("\n")[0],
+    flowCount,
+    drillVisibleCount,
+    exportCheck: magicCheck,
+    perf4k,
     consoleErrors: consoleErrors.length,
     screenshot: outPng,
   }),

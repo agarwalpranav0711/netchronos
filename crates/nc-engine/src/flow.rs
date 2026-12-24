@@ -207,6 +207,7 @@ pub struct FlowSummary {
     pub dup_acks: [u32; 2],
     pub rsts: u16,
     pub seen_dirs: u8,
+    pub saw_fin: bool,
     pub capture_gap: bool,
     pub handshake_retx: bool,
     pub irtt_us: Option<u32>,
@@ -214,6 +215,7 @@ pub struct FlowSummary {
     pub synack_to_ack_us: Option<u32>,
     pub srtt_us: Option<f32>,
     pub rttvar_us: f32,
+    pub rtt_max_us: u32,
 }
 
 impl FlowSummary {
@@ -234,6 +236,7 @@ impl FlowSummary {
             dup_acks: [0; 2],
             rsts: 0,
             seen_dirs: 0,
+            saw_fin: false,
             capture_gap: false,
             handshake_retx: false,
             irtt_us: None,
@@ -241,6 +244,7 @@ impl FlowSummary {
             synack_to_ack_us: None,
             srtt_us: None,
             rttvar_us: 0.0,
+            rtt_max_us: 0,
         }
     }
 
@@ -272,6 +276,9 @@ impl FlowSummary {
         if (self.seen_dirs & 2) != 0 {
             f |= flow_flags::SEEN_DIR1;
         }
+        if self.saw_fin {
+            f |= flow_flags::SAW_FIN;
+        }
         if self.rsts > 0 {
             f |= flow_flags::SAW_RST;
         }
@@ -287,7 +294,16 @@ impl FlowSummary {
         f
     }
 
+    pub fn rtt_p99_est_us(&self) -> u32 {
+        if self.rtt_max_us > 0 {
+            self.rtt_max_us
+        } else {
+            self.irtt_us.unwrap_or(0)
+        }
+    }
+
     fn update_rfc6298(&mut self, sample_us: u32) {
+        self.rtt_max_us = self.rtt_max_us.max(sample_us);
         let r = sample_us as f32;
         if let Some(prev_srtt) = self.srtt_us {
             let err = (prev_srtt - r).abs();
@@ -376,6 +392,18 @@ impl FlowTable {
     pub fn snapshot_summaries(&self) -> Vec<FlowSummary> {
         let mut out = Vec::with_capacity(self.archived.len() + self.slots.len());
         out.extend(self.archived.iter().cloned());
+        out.extend(self.slots.iter().map(|s| s.cold.clone()));
+        out
+    }
+
+    /// Drains all archived (evicted/reused) flow summaries accumulated since last drain.
+    pub fn drain_archived(&mut self) -> Vec<FlowSummary> {
+        self.archived.drain(..).collect()
+    }
+
+    /// Returns references/clones of currently active flow summaries (used at end-of-capture flush).
+    pub fn drain_active_and_archived(&mut self) -> Vec<FlowSummary> {
+        let mut out = self.drain_archived();
         out.extend(self.slots.iter().map(|s| s.cold.clone()));
         out
     }
@@ -539,6 +567,7 @@ impl FlowTable {
 
         if is_fin {
             hot.hot_flags |= HOT_SAW_FIN;
+            cold.saw_fin = true;
         }
         if is_rst {
             hot.rsts = hot.rsts.saturating_add(1);

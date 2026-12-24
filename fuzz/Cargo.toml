@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 nc-parse = { path = "../crates/nc-parse" }
+nc-engine = { path = "../crates/nc-engine" }
 etherparse = "0.21"
 
 [[bin]]
@@ -29,6 +30,13 @@ bench = false
 [[bin]]
 name = "fuzz_diff_etherparse"
 path = "fuzz_targets/fuzz_diff_etherparse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_query_filter"
+path = "fuzz_targets/fuzz_query_filter.rs"
 test = false
 doc = false
 bench = false

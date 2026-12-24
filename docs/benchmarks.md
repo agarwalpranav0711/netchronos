@@ -48,3 +48,29 @@ Raw `PacketMeta` in memory is **48.00 B/pkt**; the full 18-column row stored in 
 ### Honest Takeaways & Limitations
 1. **Why `syn_flood` floors at ~14.02 B/pkt:** 100k unique spoofed `src_ip` (4 B), `src_port` (2 B), random `ISN seq` (4 B), and `flow_id` (4 B) carry ~14 bytes/packet of incompressible entropy. The 4,096-entry dictionary aborts cleanly at key `4097` to `Raw`, and the 4 KiB `lz4_flex` probe skips those incompressible columns cleanly without wasting CPU (`290.3 MB/s` encode).
 2. **Why `bulk_tcp` drops from 13.43 to 4.74 B/pkt with LZ4:** Constant-step `seq` sequences bypass block dictionaries (`Raw u32`) but exhibit exact 4-byte stride repetition that `lz4_flex` collapses strongly.
+
+---
+
+## 3. Week-2 Query, API, Server RSS & UI Frame Baselines (Days 11–14)
+
+*(Quick unpinned `--release` timing runs on `i5-13420H` WSL2 `ext4`; full Criterion + core-pinned open-loop `veth` benchmarks arrive in Week 3.)*
+
+### Query & Ingest Latency (`benchdata/incident_demo.pcap`, `90,924` pkts / `2` blocks / `1.625 MiB`)
+- **Command (`bench-queries`):** `cargo run --release --quiet -p nc-app -- bench-queries benchdata/incident_demo.pcap`
+  - **End-to-end replay ingest (`.pcap -> nc-ring -> nc-parse -> flow -> .nchr + .nagg + .nflw`):** **`151.4 ms`** (`~600.6k pkts/s` unpinned offline wall rate)
+  - **`/buckets` rollup slice + `NCB1` encode (4k window):** `1 ms` = **`0.098 ms`** (`p95=0.129 ms`), `10 ms` = **`0.009 ms`**, `1 s` = **`0.000 ms`**
+  - **`/packets` (`limit=2000`) `SegmentReader` scan + `NCP1` encode:**
+    - **LRU-Cold / Host+Guest OS-Warm** (`reader.clear_cache()`, note WSL2 double-cache caveat — cannot flush Windows NT standby cache without `sudo`/VM restart): **`3.549 ms`** (`retransmit=true`, 1 block = **`3.551 ms`**)
+    - **LRU-Warm (`128 MiB` userspace column cache):** **`0.172 ms`**
+- **End-to-end HTTP over `127.0.0.1:7420` (`target/release/netchronos serve` + Python `urllib`, 15 trials):**
+  - `GET /api/v1/buckets?res=1000` (`1 ms`): median **`0.701 ms`** (`min=0.608 ms`)
+  - `GET /api/v1/buckets?res=10000` (`10 ms`): median **`0.682 ms`** (`min=0.611 ms`)
+  - `GET /api/v1/buckets?res=1000000` (`1 s`): median **`0.529 ms`** (`min=0.421 ms`)
+  - `GET /api/v1/packets?limit=2000` (warm): median **`0.921 ms`**
+  - **Server Peak RSS (`/usr/bin/time -v` across ingest + HTTP + 32-req stress + CDP test):** **`36,796 KiB` (~35.9 MiB)**
+
+### Interactive UI Draw Time (`Canvas2D`, Headless Chromium `1280x820`, `dpr=1.5`)
+- **Command:** `node scripts/ui_smoke_test.mjs http://127.0.0.1:7420 9222 artifacts/day14_interactive_ui.png` (`200` frames inside real `requestAnimationFrame` with `makeSyntheticBuckets(4000)`)
+- **Measured `4,000`-bucket frame draw:** **`median = 0.50 ms`**, **`p99 = 1.20 ms`**, **`max = 2.90 ms`** (`0` console errors)
+
+
