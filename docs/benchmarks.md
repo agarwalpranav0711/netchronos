@@ -72,5 +72,59 @@ Raw `PacketMeta` in memory is **48.00 B/pkt**; the full 18-column row stored in 
 ### Interactive UI Draw Time (`Canvas2D`, Headless Chromium `1280x820`, `dpr=1.5`)
 - **Command:** `node scripts/ui_smoke_test.mjs http://127.0.0.1:7420 9222 artifacts/day14_interactive_ui.png` (`200` frames inside real `requestAnimationFrame` with `makeSyntheticBuckets(4000)`)
 - **Measured `4,000`-bucket frame draw:** **`median = 0.50 ms`**, **`p99 = 1.20 ms`**, **`max = 2.90 ms`** (`0` console errors)
+- **Week-3 Re-verification (`day17_incidents_ui.png`, incident markers + explanation panel enabled):** **`median = 0.60 ms`**, **`p99 = 1.10 ms`**, **`max = 1.30 ms`**, `incCount = 3`, `consoleErrors = 0`.
+
+---
+
+## 4. Week-3 Criterion Microbenches & Hot-Path Zero-Allocation Proof (Day 20)
+
+All runs execute inside WSL2 `Ubuntu-22.04` on `i5-13420H` (`rustc 1.97.1`, `--bench` / `--release` with `lto = "thin"`, **unpinned threads**, **microsecond-resolution software timestamps**). We never claim "wire speed".
+
+### Hot-Path Zero-Allocation Proof (`dhat`)
+- **Command:** `cargo test -p nc-engine --features dhat-heap --test hot_path_zero_alloc -- --nocapture`
+- **Scope:** After 32 warmup packets across 16 active flows, executes **10,000 mixed packets** through `nc_ring::Producer::try_write_with -> Consumer::try_pop -> nc_parse::parse_packet_full -> FlowTable::process -> DetectEngine::push_packet`.
+- **Measured Delta:** **`delta_blocks = 0, delta_bytes = 0`** (`0` heap allocations per packet in steady state).
+
+### Criterion `0.8` Microbenches (`5 s` warmup, `10 s` measurement, `100` samples)
+- **Command:** `cargo bench -p nc-engine --bench hot_path`
+
+| Benchmark | Batch / Unit | Median [CI] | Throughput | What Limits This Number |
+|---|---|---|---|---|
+| `nc_parse/parse_10k_mixed` | `10,000` Eth/IPv4/(TCP+UDP) frames | **`170.15 µs`** `[169.43..170.91]` | **`58.771 Melem/s`** (~`17.0 ns/pkt`) | Branch prediction & unaligned header loads across mixed TCP/UDP; single-core scalar slice cursors |
+| `nc_flow/flow_update_4k_mixed` | `4,096` warm-flow packets | **`84.082 µs`** `[83.707..84.452]` | **`48.714 Melem/s`** (~`20.5 ns/pkt`) | L1 cache residency & `ahash` lookup across 1,000 active flows |
+| `nc_codec/ts_dod_encode_decode_65k` | `65,536` timestamps (round-trip) | **`311.92 µs`** `[311.01..312.90]` | **`210.10 Melem/s`** | Scalar ZigZag/LEB128 branch predictor on delta bit-widths |
+| `spsc_2thread_65k_slots/nc_ring_cached_4096` | `65,536` `256 B` `PacketSlot`s (`drain_batch(64)` + `try_write_with`) | **`656.43 µs`** `[636.87..676.02]` | **`99.838 Melem/s`** | `256 B` memcpy per slot + WSL2 unpinned P/E-core scheduling jitter |
+| `spsc_2thread_65k_slots/rtrb_0_4_1_baseline_4096` | `65,536` `256 B` `PacketSlot`s (single `push`/`pop` dev baseline) | **`2.5646 ms`** `[2.5043..2.6210]` | **`25.555 Melem/s`** | Per-element `pop()` atomic/index checks vs `nc-ring`'s `drain_batch(64)` cursor amortization |
+| `nc_store/block_encode_write_seal_65k` | `65,536` rows -> `.nchr` file + seal | **`10.256 ms`** `[10.056..10.461]` | **`6.3900 Melem/s`** | Dict build + 3-stage `crc32c` + `lz4_flex` + OS write/flush to `ext4` page cache |
+| `nc_store/block_read_decode_65k` | `65,536` rows read + verify CRC (`LRU-cold`) | **`971.70 µs`** `[968.55..974.66]` | **`67.444 Melem/s`** | Decompression + 3-stage `crc32c` verification + output `Vec` fills |
+
+---
+
+## 5. End-to-End Macrobench (`bench-ingest`, 5 Runs) & Query Latency (Day 20)
+
+- **Caveats:** Unpinned WSL2 vCPUs (`i5-13420H` hybrid P+E cores, AC thermal/turbo behavior), reading `.pcap` and writing `.nchr`/`.nagg`/`.nflw`/`.ninc` on WSL2 `ext4` virtual disk (`host-warm` page cache). `RssAnon`/`RssFile` measured from `/proc/self/smaps_rollup`.
+
+### `bench-ingest` (`cargo build --release --bin netchronos && ./target/release/netchronos bench-ingest <pcap> --runs 5`)
+
+| Dataset | Parsed Pkts | `.nchr` B/pkt | Elapsed Median (Min..Max) | Throughput | `smaps_rollup` (`RssAnon` / `RssFile`) | Limiting Factor |
+|---|---:|---:|---:|---:|---:|---|
+| `benchdata/incident_demo.pcap` | 90,924 | `17.88` | **`93.17 ms`** (`79.03..101.91`) | **`975,935 pps`** (`126.78 MB/s`) | `21,900 KiB` / `2,276 KiB` | Small capture dominated by flow/writer thread startup & `.nflw`/`.nagg` flush |
+| `benchdata/scale_2m.pcap` | 2,100,000 | `0.02` | **`242.33 ms`** (`230.00..278.59`) | **`8,665,837 pps`** (`693.27 MB/s`) | `22,956 KiB` / `2,120 KiB` | Uniform single-flow block constants (`0.02 B/pkt` compressed); bounded by `.pcap` decode & SPSC slot copy |
+| `benchdata/ablation_bulk_tcp.pcap` | 100,000 | `4.74` | **`50.72 ms`** (`47.24..52.30`) | **`1,971,429 pps`** (`382.46 MB/s`) | `26,212 KiB` / `2,292 KiB` | Flow tracking + `lz4_flex` over monotonic `seq` strides |
+| `benchdata/ablation_syn_flood.pcap` | 100,000 | `14.02` | **`115.82 ms`** (`111.72..146.99`) | **`863,438 pps`** (`60.44 MB/s`) | `19,628 KiB` / `2,120 KiB` | `100,000` cold `FlowTable` heap allocations + 100k random-key `.nflw` serialization |
+
+### Multi-Block Query Latency (`scale_2m.pcap`, `2.1M` pkts / `33` blocks, `./target/release/netchronos bench-queries benchdata/scale_2m.pcap`)
+
+| Query | Cache State | Measured Median | What Limits This Number |
+|---|---|---:|---|
+| `/buckets` rollup (`res = 1 ms`) | In-memory `.nagg` pyramid | **`0.096 ms`** (`p95 = 0.158 ms`) | `NCB1` column copy & `align8` padding |
+| `/buckets` rollup (`res = 10 ms`) | In-memory `.nagg` pyramid | **`0.007 ms`** (`p95 = 0.017 ms`) | Tiny vector scan |
+| `/buckets` rollup (`res = 1 s`) | In-memory `.nagg` pyramid | **`0.000 ms`** (`p95 = 0.001 ms`) | ~60 buckets fit in L1 cache |
+| `/packets` (`limit = 2000`) | **LRU-cold / Guest-warm (Host-warm)** | **`0.940 ms`** | Single-block selective column decode + `crc32c` |
+| `/packets` (`limit = 2000`) | **LRU-warm** | **`0.166 ms`** | Cached column slice lookup + `NCP1` encode |
+| `/packets` (`filter = retransmit=true`, 1 blk) | **LRU-cold** | **`0.820 ms`** | `DerivedFlags` block-summary skip + predicate scan |
+| `/packets` (`2,100,000` full scan, 33 blk) | **LRU-cold / Guest-warm (Host-warm)** | **`140.081 ms`** | Full 33-block columnar decode + `NCP1` buffer serialization |
+| `bench-flows-500k` (`FlowIndex` build + 5s top-50) | `500,000` synthetic flows | **`0.378 ms`** (`p95 = 0.564 ms`; full 500k = `6.710 ms`) | Prefix-max binary skip & `top-50` bounded min-heap |
+
 
 

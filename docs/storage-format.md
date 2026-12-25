@@ -13,7 +13,7 @@ All multi-byte integers are **little-endian**. All file headers, block preambles
 | `0x06` | 2 | `header_size` | `64` |
 | `0x08` | 8 | `segment_id` | Monotonic segment identifier (cache key namespace) |
 | `0x10` | 8 | `created_unix_us` | Segment creation timestamp (`0` allowed in offline replay) |
-| `0x18` | 4 | `file_flags` | Reserved bitmask (`0`) |
+| `0x18` | 4 | `file_flags` | `bit 0 = FLAG_IP_ANONYMIZED (1)` (`--anonymize prefix\|unlink`); remaining bits `0` |
 | `0x1C` | 2 | `schema_version` | `1` (18 columns per packet row) |
 | `0x1E` | 2 | `max_block_log2` | `16` (`65_536` max rows/block) |
 | `0x20` | 28 | `reserved` | Zero-filled (`0`) |
@@ -66,4 +66,14 @@ Written at segment seal:
 - **Segment Trailer (`32 B`):** `footer_offset: u64`, `footer_len: u64`, `block_count: u32`, `trailer_flags: u32 = 0`, `trailer_crc32c: u32`, `magic = "NHCE"`.
 
 Unsealed/crashed files missing a valid trailer fall back to `recover_and_seal_segment`, which validates all 3 CRC32C stages per block, truncates any partial tail block, and writes a fresh Footer + Trailer.
+
+---
+
+## 4. Companion Integrity-Checked Store Files
+
+Every persisted capture shares the same filename stem with independent versioned binary formats protected by **CRC32C**:
+- **`.nagg`** (`NAGG` magic, v1): Serialized multi-resolution pyramid (`1 ms`, `10 ms`, `100 ms`, `1 s`, `10 s` sparse buckets + compact `DDSketch` latency buckets from `10 ms` up + `late_packets`).
+- **`.nflw`** (`NFLW` magic, v1): Persisted evicted + final `FlowSummary` records (`112 B` fixed records) feeding `FlowIndex` `/api/v1/flows` queries.
+- **`.ninc`** (`NINC` magic, v1): Persisted `IncidentRecord` timeline markers, `capture_mode`, `warmup_done`, and `SpaceSavingTopK` top offenders.
+
 

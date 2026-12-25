@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = []
 live-capture = ["dep:pcap"]
+dhat-heap = ["dep:dhat"]
 
 [dependencies]
 nc-ring = { path = "../nc-ring" }
@@ -15,13 +16,20 @@ nc-parse = { path = "../nc-parse" }
 ahash = "0.8.17"
 arc-swap = "1.9.5"
 crc32c = "0.6.9"
+dhat = { version = "0.3", optional = true }
 hashbrown = "0.17.2"
 lz4_flex = "0.14.2"
 pcap = { version = "2.5", optional = true }
 zeroize = "1.8"
 
 [dev-dependencies]
+criterion = "0.8"
 proptest = "1"
+rtrb = "0.4.1"
+
+[[bench]]
+name = "hot_path"
+harness = false
 
 [lints]
 workspace = true
