@@ -1638,6 +1638,12 @@ impl MultiSegmentReader {
         &self.segments
     }
 
+    pub fn clear_cache(&self) {
+        for seg in &self.segments {
+            seg.clear_cache();
+        }
+    }
+
     /// Scans `[t0, t1]` seamlessly across all active segments using global `(ts_us, global_seq)` keyset cursoring.
     pub fn scan_ast_cursor_with_cancel<F: FnMut() -> bool>(
         &self,

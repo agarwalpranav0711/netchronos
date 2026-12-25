@@ -576,7 +576,7 @@ async function boot(): Promise<void> {
   });
 
   const pollUntilDone = async (): Promise<void> => {
-    for (let attempt = 0; attempt < 60; attempt++) {
+    for (let attempt = 0; ; attempt++) {
       const [st, range, incResp] = await Promise.all([
         fetchStatus(),
         fetchRange(),
@@ -595,22 +595,25 @@ async function boot(): Promise<void> {
       if (range.min_ts_us !== null && range.max_ts_us !== null) {
         captureMinUs = range.min_ts_us;
         captureMaxUs = range.max_ts_us;
-        if (attempt === 0 || !st.done) {
+        if (attempt === 0 || (st.mode === "replay" && !st.done)) {
           chart.setCaptureBounds(range.min_ts_us, range.max_ts_us);
           activeWindowFrom = range.min_ts_us;
           activeWindowTo = range.max_ts_us;
           updateExportHref();
         }
         const px = chart.plotWidth();
+        const curView = chart.getViewRange();
+        const qFrom = st.mode === "live" && attempt > 0 ? curView.fromUs : range.min_ts_us;
+        const qTo = st.mode === "live" && attempt > 0 ? curView.toUs : range.max_ts_us;
         currentResUs = selectLodResolutionUs(
-          range.max_ts_us - range.min_ts_us,
+          qTo - qFrom,
           px,
           currentResUs,
           availableRes,
         );
         await coordinator.load(
-          range.min_ts_us,
-          range.max_ts_us,
+          qFrom,
+          qTo,
           px,
           currentResUs,
           (fallback) => chart.setData(fallback),
@@ -623,10 +626,10 @@ async function boot(): Promise<void> {
           },
         );
       }
-      if (st.done) {
+      if (st.done || (st.mode !== "live" && attempt >= 60)) {
         break;
       }
-      await new Promise((r) => window.setTimeout(r, 150));
+      await new Promise((r) => window.setTimeout(r, st.mode === "live" ? 1_000 : 150));
     }
   };
 

@@ -1,7 +1,8 @@
 //! Multi-segment rotation (`max_segment_bytes` / `max_segment_age_us`) and bounded retention (`ADR-LEG-01`).
 
 use crate::store::{
-    BlockBuilder, MultiSegmentReader, SegmentReader, SegmentWriter, StoreError, WriteOptions,
+    BlockBuilder, BlockIndexEntry, MultiSegmentReader, SegmentReader, SegmentWriter, StoreError,
+    WriteOptions,
 };
 use nc_parse::PacketMeta;
 use std::collections::VecDeque;
@@ -90,6 +91,30 @@ impl MultiSegmentWriter {
 
     pub fn sealed_segments(&self) -> &VecDeque<SealedSegmentInfo> {
         &self.sealed
+    }
+
+    pub fn active_row_count(&self) -> usize {
+        self.builder.len()
+    }
+
+    pub fn has_pending_data(&self) -> bool {
+        !self.builder.is_empty()
+            || self
+                .active_writer
+                .as_ref()
+                .is_some_and(|(_, w)| !w.blocks().is_empty())
+    }
+
+    pub fn current_multi_reader(&self) -> MultiSegmentReader {
+        MultiSegmentReader::new(self.sealed.iter().map(|s| Arc::clone(&s.reader)).collect())
+    }
+
+    pub fn all_blocks(&self) -> Vec<BlockIndexEntry> {
+        let mut out = Vec::new();
+        for seg in &self.sealed {
+            out.extend_from_slice(seg.reader.blocks());
+        }
+        out
     }
 
     pub fn total_disk_bytes(&self) -> u64 {

@@ -112,6 +112,8 @@ async def self_test() -> None:
             while data := await reader.read(4096):
                 writer.write(data)
                 await writer.drain()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
         finally:
             writer.close()
 

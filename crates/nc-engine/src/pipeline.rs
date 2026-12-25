@@ -11,8 +11,8 @@ use crate::flow::{FlowSummary, FlowTable};
 use crate::flow_store::{FlowIndex, FlowSegmentWriter};
 use crate::rollup::{Bucket1s, MultiResPyramid, MultiResRollup, write_nagg};
 use crate::store::{
-    BlockBuilder, BlockIndexEntry, FILE_FLAG_IP_ANONYMIZED, SegmentReader, SegmentWriter,
-    WriteOptions,
+    BlockBuilder, BlockIndexEntry, FILE_FLAG_IP_ANONYMIZED, MultiSegmentReader, SegmentReader,
+    SegmentWriter, WriteOptions,
 };
 use arc_swap::ArcSwap;
 use nc_parse::{LinkType, ParseCounters, ParseOutcome, TcpOpts, parse_packet_full};
@@ -69,6 +69,7 @@ pub struct StoreSnapshot {
     pub clock_clamped: u64,
     pub ring_full_retries: u64,
     pub ring_drops: u64,
+    pub kernel_drops: u64,
     pub blocks: Vec<BlockIndexEntry>,
     pub bytes_on_disk: u64,
     pub buckets: Vec<Bucket1s>,
@@ -82,7 +83,7 @@ pub struct StoreSnapshot {
     pub detector_warmed_up: bool,
     pub max_batch_us: u64,
     pub p99_batch_us: u64,
-    pub reader: Option<Arc<SegmentReader>>,
+    pub reader: Option<Arc<MultiSegmentReader>>,
     pub nagg_path: Option<PathBuf>,
     pub nflw_path: Option<PathBuf>,
     pub ninc_path: Option<PathBuf>,
@@ -111,6 +112,7 @@ impl Default for StoreSnapshot {
             clock_clamped: 0,
             ring_full_retries: 0,
             ring_drops: 0,
+            kernel_drops: 0,
             blocks: Vec::new(),
             bytes_on_disk: 0,
             buckets: Vec::new(),
@@ -145,6 +147,20 @@ pub struct PipelineHandle {
 }
 
 impl PipelineHandle {
+    pub fn from_parts(
+        snapshot: Arc<ArcSwap<StoreSnapshot>>,
+        store_path: PathBuf,
+        capture_thread: JoinHandle<()>,
+        writer_thread: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            snapshot,
+            store_path,
+            capture_thread: Some(capture_thread),
+            writer_thread: Some(writer_thread),
+        }
+    }
+
     /// Joins both worker threads and returns the final published `StoreSnapshot`.
     pub fn wait(&mut self) -> Result<Arc<StoreSnapshot>, String> {
         if let Some(h) = self.capture_thread.take() {
@@ -406,6 +422,7 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                             clock_clamped: meta_w.clock_clamped.load(Ordering::Relaxed),
                             ring_full_retries: meta_w.ring_full_retries.load(Ordering::Relaxed),
                             ring_drops: meta_w.ring_drops.load(Ordering::Relaxed),
+                            kernel_drops: 0,
                             blocks: state.writer.blocks().to_vec(),
                             bytes_on_disk: state.writer.bytes_on_disk(),
                             buckets: buckets_1s,
@@ -492,7 +509,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     batch_us_samples[((batch_us_samples.len() - 1) * 99) / 100]
                 };
                 let reader = if bytes_on_disk > 0 {
-                    SegmentReader::open(&store_path).ok().map(Arc::new)
+                    SegmentReader::open(&store_path)
+                        .ok()
+                        .map(|r| Arc::new(MultiSegmentReader::new(vec![Arc::new(r)])))
                 } else {
                     None
                 };
@@ -508,6 +527,7 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     clock_clamped: meta_w.clock_clamped.load(Ordering::Relaxed),
                     ring_full_retries: meta_w.ring_full_retries.load(Ordering::Relaxed),
                     ring_drops: meta_w.ring_drops.load(Ordering::Relaxed),
+                    kernel_drops: 0,
                     blocks,
                     bytes_on_disk,
                     buckets,

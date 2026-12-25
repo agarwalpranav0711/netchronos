@@ -6,8 +6,10 @@ mod pcap_export;
 mod server;
 
 use crate::server::{AppState, build_router};
+use nc_engine::anonymize::AnonymizeMode;
 use nc_engine::capture::PcapReader;
 use nc_engine::flow::FlowTable;
+use nc_engine::live_capture::validate_live_interface;
 use nc_engine::pipeline::{PipelineConfig, spawn_replay_pipeline};
 use nc_engine::store::{BlockBuilder, SegmentReader, SegmentWriter, WriteOptions};
 use nc_parse::{
@@ -39,6 +41,22 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("record") => match parse_record_args(&args[1..]).and_then(run_record) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("bench-ingest") if args.len() >= 2 => {
+            match parse_bench_ingest_args(&args[1..]).and_then(run_bench_ingest) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("bench-check") if args.len() == 3 => match run_bench_check(&args[1], &args[2]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -71,8 +89,12 @@ fn main() -> ExitCode {
             eprintln!("Usage:");
             eprintln!("  netchronos replay <file.pcap>");
             eprintln!(
-                "  netchronos serve --pcap <file.pcap> [--port 7420] [--ui-dir web/dist] [--store <path.nchr>]"
+                "  netchronos serve --pcap <file.pcap> [--port 7420] [--ui-dir web/dist] [--store <path.nchr>] [--anonymize off|prefix|unlink] [--max-disk-bytes N] [--max-age S]"
             );
+            eprintln!(
+                "  netchronos record --iface <lo|veth*> [--port 7420] [--ui-dir web/dist] [--store <path.nchr>] [--anonymize off|prefix|unlink] [--max-disk-bytes N] [--max-age S]"
+            );
+            eprintln!("  netchronos bench-ingest <file.pcap> [--runs 5]");
             eprintln!("  netchronos bench-check <file.pcap> <truth.json>");
             eprintln!("  netchronos bench-ablation <file1.pcap> [<file2.pcap> ...]");
             eprintln!("  netchronos bench-queries <file.pcap>");
@@ -87,6 +109,9 @@ struct ServeArgs {
     port: Option<u16>,
     ui_dir: Option<PathBuf>,
     store: Option<PathBuf>,
+    anonymize: AnonymizeMode,
+    max_disk_bytes: u64,
+    max_age_secs: u64,
 }
 
 fn parse_serve_args(rest: &[String]) -> Result<ServeArgs, String> {
@@ -94,6 +119,9 @@ fn parse_serve_args(rest: &[String]) -> Result<ServeArgs, String> {
     let mut port: Option<u16> = None;
     let mut ui_dir: Option<PathBuf> = Some(PathBuf::from("web/dist"));
     let mut store: Option<PathBuf> = None;
+    let mut anonymize = AnonymizeMode::Off;
+    let mut max_disk_bytes: u64 = 2 * 1024 * 1024 * 1024;
+    let mut max_age_secs: u64 = 24 * 3600;
 
     let mut i = 0;
     while i < rest.len() {
@@ -125,6 +153,25 @@ fn parse_serve_args(rest: &[String]) -> Result<ServeArgs, String> {
                 let val = rest.get(i).ok_or("--store requires a value")?;
                 store = Some(PathBuf::from(val));
             }
+            "--anonymize" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--anonymize requires a value")?;
+                anonymize = AnonymizeMode::parse(val)?;
+            }
+            "--max-disk-bytes" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--max-disk-bytes requires a value")?;
+                max_disk_bytes = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-disk-bytes '{val}'"))?;
+            }
+            "--max-age" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--max-age requires a value")?;
+                max_age_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-age '{val}'"))?;
+            }
             other => return Err(format!("unknown flag '{other}'")),
         }
         i += 1;
@@ -136,6 +183,9 @@ fn parse_serve_args(rest: &[String]) -> Result<ServeArgs, String> {
         port,
         ui_dir,
         store,
+        anonymize,
+        max_disk_bytes,
+        max_age_secs,
     })
 }
 
@@ -145,10 +195,11 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
         std::env::temp_dir().join(format!("netchronos_serve_{}.nchr", std::process::id()))
     });
 
-    let mut pipeline = spawn_replay_pipeline(PipelineConfig::for_replay(
-        args.pcap.clone(),
-        store_path.clone(),
-    ))?;
+    let mut cfg = PipelineConfig::for_replay(args.pcap.clone(), store_path.clone());
+    cfg.anonymize = args.anonymize;
+    cfg.max_disk_bytes = args.max_disk_bytes;
+    cfg.max_age_secs = args.max_age_secs;
+    let mut pipeline = spawn_replay_pipeline(cfg)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -164,8 +215,9 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
             .port();
         let ui_dir = args.ui_dir.filter(|d| d.exists());
         println!(
-            "NetChronos serving {} on http://127.0.0.1:{bound_port}",
-            args.pcap.display()
+            "NetChronos serving {} on http://127.0.0.1:{bound_port} (anonymize={})",
+            args.pcap.display(),
+            args.anonymize.as_str()
         );
         if let Some(dir) = &ui_dir {
             println!("UI directory: {}", dir.display());
@@ -188,8 +240,279 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(store_path.with_extension("nagg"));
         let _ = std::fs::remove_file(store_path.with_extension("nflw"));
+        let _ = std::fs::remove_file(store_path.with_extension("ninc"));
     }
     res
+}
+
+#[cfg_attr(not(feature = "live-capture"), allow(dead_code))]
+struct RecordArgs {
+    iface: String,
+    port: Option<u16>,
+    ui_dir: Option<PathBuf>,
+    store: Option<PathBuf>,
+    anonymize: AnonymizeMode,
+    max_disk_bytes: u64,
+    max_age_secs: u64,
+}
+
+fn parse_record_args(rest: &[String]) -> Result<RecordArgs, String> {
+    let mut iface: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut ui_dir: Option<PathBuf> = Some(PathBuf::from("web/dist"));
+    let mut store: Option<PathBuf> = None;
+    let mut anonymize = AnonymizeMode::Off;
+    let mut max_disk_bytes: u64 = 2 * 1024 * 1024 * 1024;
+    let mut max_age_secs: u64 = 24 * 3600;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--iface" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--iface requires a value")?;
+                iface = Some(val.clone());
+            }
+            "--port" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--port requires a value")?;
+                port = Some(
+                    val.parse::<u16>()
+                        .map_err(|_| format!("invalid port '{val}'"))?,
+                );
+            }
+            "--ui-dir" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--ui-dir requires a value")?;
+                ui_dir = if val == "none" {
+                    None
+                } else {
+                    Some(PathBuf::from(val))
+                };
+            }
+            "--store" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--store requires a value")?;
+                store = Some(PathBuf::from(val));
+            }
+            "--anonymize" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--anonymize requires a value")?;
+                anonymize = AnonymizeMode::parse(val)?;
+            }
+            "--max-disk-bytes" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--max-disk-bytes requires a value")?;
+                max_disk_bytes = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-disk-bytes '{val}'"))?;
+            }
+            "--max-age" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--max-age requires a value")?;
+                max_age_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-age '{val}'"))?;
+            }
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let iface = iface.ok_or("missing required --iface <lo|veth*>")?;
+    validate_live_interface(&iface)?;
+    Ok(RecordArgs {
+        iface,
+        port,
+        ui_dir,
+        store,
+        anonymize,
+        max_disk_bytes,
+        max_age_secs,
+    })
+}
+
+#[cfg(not(feature = "live-capture"))]
+fn run_record(args: RecordArgs) -> Result<(), String> {
+    let _ = args;
+    Err(
+        "live capture requires rebuilding with --features live-capture (and libpcap-dev installed)"
+            .into(),
+    )
+}
+
+#[cfg(feature = "live-capture")]
+fn run_record(args: RecordArgs) -> Result<(), String> {
+    use nc_engine::live_capture::{LiveConfig, spawn_live_pipeline};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp_store = args.store.is_none();
+    let dir = std::env::temp_dir().join(format!("netchronos_live_{}", std::process::id()));
+    let store_path = args.store.unwrap_or_else(|| dir.join("live.nchr"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut cfg = LiveConfig::new(args.iface.clone(), store_path.clone(), Arc::clone(&stop));
+    cfg.anonymize = args.anonymize;
+    cfg.max_disk_bytes = args.max_disk_bytes;
+    cfg.max_age_secs = args.max_age_secs;
+
+    let mut pipeline = spawn_live_pipeline(cfg)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed creating tokio runtime: {e}"))?;
+
+    let res = rt.block_on(async {
+        let listener = bind_local_port(args.port).await?;
+        let bound_port = listener
+            .local_addr()
+            .map_err(|e| format!("failed reading local addr: {e}"))?
+            .port();
+        let ui_dir = args.ui_dir.filter(|d| d.exists());
+        println!(
+            "NetChronos LIVE capture on iface={} -> http://127.0.0.1:{bound_port} (anonymize={})",
+            args.iface,
+            args.anonymize.as_str()
+        );
+        let state = AppState::new(Arc::clone(&pipeline.snapshot), bound_port);
+        let app = build_router(state, ui_dir);
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .map_err(|e| format!("server failed: {e}"))?;
+        Ok::<(), String>(())
+    });
+
+    stop.store(true, Ordering::Release);
+    let _ = pipeline.wait();
+    if temp_store {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    res
+}
+
+struct BenchIngestArgs {
+    pcap: PathBuf,
+    runs: usize,
+}
+
+fn parse_bench_ingest_args(rest: &[String]) -> Result<BenchIngestArgs, String> {
+    let pcap = PathBuf::from(rest.first().ok_or("bench-ingest requires <file.pcap>")?);
+    let mut runs = 5usize;
+    let mut i = 1;
+    while i < rest.len() {
+        if rest[i] == "--runs" {
+            i += 1;
+            let val = rest.get(i).ok_or("--runs requires a value")?;
+            runs = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --runs '{val}'"))?
+                .max(1);
+        } else {
+            return Err(format!("unknown flag '{}'", rest[i]));
+        }
+        i += 1;
+    }
+    Ok(BenchIngestArgs { pcap, runs })
+}
+
+fn read_smaps_rss_kib() -> (Option<u64>, Option<u64>) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(txt) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+            let mut anon = None;
+            let mut file = None;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("Rss:") {
+                    let _ = rest;
+                } else if let Some(rest) = line.strip_prefix("Anonymous:") {
+                    anon = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok());
+                } else if let Some(rest) = line.strip_prefix("Shared_Clean:") {
+                    let v = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    file = Some(file.unwrap_or(0) + v);
+                } else if let Some(rest) = line.strip_prefix("Private_Clean:") {
+                    let v = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    file = Some(file.unwrap_or(0) + v);
+                }
+            }
+            return (anon, file);
+        }
+    }
+    (None, None)
+}
+
+fn run_bench_ingest(args: BenchIngestArgs) -> Result<(), String> {
+    let pcap_bytes = std::fs::metadata(&args.pcap)
+        .map_err(|e| format!("failed stating {}: {e}", args.pcap.display()))?
+        .len();
+    let mut ms_samples = Vec::with_capacity(args.runs);
+    let mut last_parsed = 0u64;
+    let mut last_bytes_disk = 0u64;
+    let mut last_blocks = 0usize;
+
+    for r in 0..args.runs {
+        let store_path =
+            std::env::temp_dir().join(format!("nc_bench_ingest_{}_{r}.nchr", std::process::id()));
+        let t0 = Instant::now();
+        let mut h = spawn_replay_pipeline(PipelineConfig::for_replay(
+            args.pcap.clone(),
+            store_path.clone(),
+        ))?;
+        let snap = h.wait()?;
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(err) = &snap.error {
+            return Err(err.clone());
+        }
+        last_parsed = snap.counters.parsed_ok;
+        last_bytes_disk = snap.bytes_on_disk;
+        last_blocks = snap.blocks.len();
+        ms_samples.push(dt_ms);
+
+        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_file(store_path.with_extension("nagg"));
+        let _ = std::fs::remove_file(store_path.with_extension("nflw"));
+        let _ = std::fs::remove_file(store_path.with_extension("ninc"));
+    }
+
+    ms_samples.sort_by(f64::total_cmp);
+    let min_ms = ms_samples[0];
+    let med_ms = ms_samples[ms_samples.len() / 2];
+    let max_ms = ms_samples[ms_samples.len() - 1];
+    let med_pps = (last_parsed as f64) / (med_ms / 1000.0);
+    let med_mbs = (pcap_bytes as f64 / 1_000_000.0) / (med_ms / 1000.0);
+    let b_per_pkt = (last_bytes_disk as f64) / (last_parsed.max(1) as f64);
+    let (rss_anon_kib, rss_file_kib) = read_smaps_rss_kib();
+
+    println!(
+        "bench-ingest {} (runs={}): parsed={} pcap_bytes={} blocks={} store_bytes={} ({:.2} B/pkt) | elapsed median={:.2} ms min={:.2} ms max={:.2} ms | throughput={:.0} pps ({:.2} MB/s) | smaps_rollup RssAnon={} KiB RssFile={} KiB",
+        args.pcap.display(),
+        args.runs,
+        last_parsed,
+        pcap_bytes,
+        last_blocks,
+        last_bytes_disk,
+        b_per_pkt,
+        med_ms,
+        min_ms,
+        max_ms,
+        med_pps,
+        med_mbs,
+        rss_anon_kib.map_or("N/A".to_string(), |v| v.to_string()),
+        rss_file_kib.map_or("N/A".to_string(), |v| v.to_string()),
+    );
+    Ok(())
 }
 
 async fn bind_local_port(explicit: Option<u16>) -> Result<TcpListener, String> {
