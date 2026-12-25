@@ -60,6 +60,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("bench-flows-500k") => match run_bench_flows_500k() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
             eprintln!("Usage:");
             eprintln!("  netchronos replay <file.pcap>");
@@ -69,6 +76,7 @@ fn main() -> ExitCode {
             eprintln!("  netchronos bench-check <file.pcap> <truth.json>");
             eprintln!("  netchronos bench-ablation <file1.pcap> [<file2.pcap> ...]");
             eprintln!("  netchronos bench-queries <file.pcap>");
+            eprintln!("  netchronos bench-flows-500k");
             ExitCode::FAILURE
         }
     }
@@ -447,11 +455,15 @@ fn run_bench_queries(pcap_path: &str) -> Result<(), String> {
     let reader = snap.reader.as_ref().ok_or("missing reader")?;
 
     println!(
-        "ingest: {} parsed pkts -> {:.1} ms ({} blocks, {} B on disk)",
+        "ingest: {} parsed pkts ({} flows, {} evictions) -> {:.1} ms ({} blocks, {} B on disk) | writer batch p99={:.3} ms max={:.3} ms",
         snap.counters.parsed_ok,
+        snap.active_flows,
+        snap.flow_evictions,
         ingest_ms,
         snap.blocks.len(),
-        snap.bytes_on_disk
+        snap.bytes_on_disk,
+        snap.p99_batch_us as f64 / 1000.0,
+        snap.max_batch_us as f64 / 1000.0,
     );
 
     for res_us in [RESOLUTIONS_US[0], RESOLUTIONS_US[1], RESOLUTIONS_US[3]] {
@@ -476,7 +488,7 @@ fn run_bench_queries(pcap_path: &str) -> Result<(), String> {
         );
     }
 
-    let mid_t0 = min_ts + 20_000_000;
+    let mid_t0 = min_ts + (max_ts.saturating_sub(min_ts) / 3);
     let empty_flt = FilterAst::empty();
     let retx_flt = FilterAst::parse("retransmit=true").map_err(|e| e.to_string())?;
 
@@ -528,18 +540,110 @@ fn run_bench_queries(pcap_path: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let retx_cold_ms = t_retx_cold.elapsed().as_secs_f64() * 1000.0;
 
+    reader.clear_cache();
+    let t_full_cold = Instant::now();
+    let full_rows = reader
+        .scan_ast_cursor_with_cancel(min_ts, max_ts, &empty_flt, None, usize::MAX, || false)
+        .map_err(|e| e.to_string())?;
+    let full_cold_ms = t_full_cold.elapsed().as_secs_f64() * 1000.0;
+
     println!(
-        "packets(limit=2000) LRU-cold/OS-warm: median={:.3} ms | LRU-warm: median={:.3} ms | filter(retransmit=true, {} rows, {} blk)={:.3} ms",
+        "packets(limit=2000) LRU-cold/Guest-warm(Host-warm): median={:.3} ms | LRU-warm: median={:.3} ms | filter(retransmit=true, {} rows, {} blk)={:.3} ms | full_scan({} rows, {} blk) LRU-cold={:.3} ms",
         cold_ms[cold_ms.len() / 2],
         warm_ms[warm_ms.len() / 2],
         retx_res.rows.len(),
         retx_res.scanned_blocks,
-        retx_cold_ms
+        retx_cold_ms,
+        full_rows.rows.len(),
+        full_rows.scanned_blocks,
+        full_cold_ms
     );
 
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(store_path.with_extension("nagg"));
     let _ = std::fs::remove_file(store_path.with_extension("nflw"));
+    Ok(())
+}
+
+fn run_bench_flows_500k() -> Result<(), String> {
+    use nc_engine::filter::FilterAst;
+    use nc_engine::flow::{FlowSummary, NormalizedFlowKey};
+    use nc_engine::flow_store::{FlowIndex, FlowSort};
+
+    let n = 500_000u32;
+    let mut flows = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let t0 = 1_766_534_400_000_000u64 + u64::from(i) * 100;
+        flows.push(FlowSummary {
+            flow_id: i + 1,
+            key: NormalizedFlowKey {
+                addr_lo: 0xC633_6401,
+                addr_hi: 0xCB00_7101 + (i % 1024),
+                port_lo: 10000 + (i % 50000) as u16,
+                port_hi: 443,
+                proto: 6,
+            },
+            first_ts_us: t0,
+            last_ts_us: t0 + 1_000,
+            syn_ts_us: None,
+            synack_ts_us: None,
+            synack_seq: 0,
+            packets: [10 + (i % 50), 5],
+            bytes: [u64::from((i * 131) % 90_000), 500],
+            retx_packets: [i % 7, 0],
+            retx_bytes: [u64::from(i % 7) * 100, 0],
+            ooo_packets: [0, 0],
+            dup_acks: [0, 0],
+            rsts: 0,
+            seen_dirs: 3,
+            saw_fin: false,
+            capture_gap: false,
+            handshake_retx: false,
+            irtt_us: None,
+            syn_to_synack_us: None,
+            synack_to_ack_us: None,
+            srtt_us: None,
+            rttvar_us: 0.0,
+            rtt_max_us: 100 + (i % 500),
+        });
+    }
+
+    let t_build = Instant::now();
+    let idx = FlowIndex::build(flows);
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+    let flt = FilterAst::empty();
+    let mut win_samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let t0 = Instant::now();
+        let top = idx.query_top(
+            1_766_534_425_000_000,
+            1_766_534_430_000_000,
+            &flt,
+            FlowSort::Bytes,
+            50,
+        );
+        std::hint::black_box(top);
+        win_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    win_samples.sort_by(f64::total_cmp);
+
+    let mut full_samples = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let t0 = Instant::now();
+        let top = idx.query_top(0, u64::MAX, &flt, FlowSort::Bytes, 50);
+        std::hint::black_box(top);
+        full_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    full_samples.sort_by(f64::total_cmp);
+
+    println!(
+        "flows_500k build={:.2} ms | 5s_window_top50 median={:.3} ms (p95={:.3} ms) | full_500k_top50 median={:.3} ms",
+        build_ms,
+        win_samples[win_samples.len() / 2],
+        win_samples[(win_samples.len() * 95) / 100],
+        full_samples[full_samples.len() / 2],
+    );
     Ok(())
 }
 

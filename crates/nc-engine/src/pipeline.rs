@@ -6,16 +6,17 @@
 
 use crate::capture::PcapReader;
 use crate::flow::{FlowSummary, FlowTable};
-use crate::flow_store::FlowSegmentWriter;
+use crate::flow_store::{FlowIndex, FlowSegmentWriter};
 use crate::rollup::{Bucket1s, MultiResPyramid, MultiResRollup, write_nagg};
 use crate::store::{BlockBuilder, BlockIndexEntry, SegmentReader, SegmentWriter};
 use arc_swap::ArcSwap;
 use nc_parse::{LinkType, ParseCounters, ParseOutcome, TcpOpts, parse_packet_full};
 use nc_ring::{DEFAULT_RING_CAPACITY, DEFAULT_SNAPLEN, PacketSlot, channel};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// Policy when the `nc-ring` SPSC buffer is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,9 @@ pub struct StoreSnapshot {
     pub active_flows: usize,
     pub flow_evictions: u64,
     pub flows: Vec<FlowSummary>,
+    pub flow_index_cell: Arc<OnceLock<FlowIndex>>,
+    pub max_batch_us: u64,
+    pub p99_batch_us: u64,
     pub reader: Option<Arc<SegmentReader>>,
     pub nagg_path: Option<PathBuf>,
     pub nflw_path: Option<PathBuf>,
@@ -69,6 +73,14 @@ pub struct StoreSnapshot {
     pub max_ts_us: Option<u64>,
     pub sealed_before_ts_us: u64,
     pub error: Option<String>,
+}
+
+impl StoreSnapshot {
+    /// Lazily builds and caches the sorted/prefix-max [`FlowIndex`] without mutating or copying on queries.
+    pub fn flow_index(&self) -> &FlowIndex {
+        self.flow_index_cell
+            .get_or_init(|| FlowIndex::build(self.flows.clone()))
+    }
 }
 
 impl Default for StoreSnapshot {
@@ -87,6 +99,9 @@ impl Default for StoreSnapshot {
             active_flows: 0,
             flow_evictions: 0,
             flows: Vec::new(),
+            flow_index_cell: Arc::new(OnceLock::new()),
+            max_batch_us: 0,
+            p99_batch_us: 0,
             reader: None,
             nagg_path: None,
             nflw_path: None,
@@ -301,16 +316,35 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     writer_err: None,
                 };
 
+                let mut last_publish = Instant::now();
+                let mut batch_us_samples: Vec<u64> = Vec::with_capacity(4096);
+                let mut max_batch_us: u64 = 0;
+
                 loop {
                     let eof = meta_w.eof.load(Ordering::Acquire);
+                    let batch_t0 = Instant::now();
                     let drained = consumer.drain_batch(64, |slot| state.handle_slot(slot));
+                    if drained > 0 {
+                        let us = batch_t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        max_batch_us = max_batch_us.max(us);
+                        if batch_us_samples.len() < 8192 {
+                            batch_us_samples.push(us);
+                        }
+                    }
                     if let Some(err) = state.writer_err.take() {
                         return Err(err);
                     }
-                    if state.since_publish >= 4096 {
+                    if state.since_publish >= 16_384
+                        || (state.since_publish > 0
+                            && last_publish.elapsed() >= Duration::from_millis(250))
+                    {
                         state.since_publish = 0;
-                        let pyr = Arc::new(state.rollup.snapshot_pyramid());
-                        let buckets_1s = pyr.res_1s.clone();
+                        last_publish = Instant::now();
+                        let buckets_1s = state.rollup.snapshot_1s();
+                        let pyr = Arc::new(MultiResPyramid {
+                            res_1s: buckets_1s.clone(),
+                            ..MultiResPyramid::default()
+                        });
                         snap_w.store(Arc::new(StoreSnapshot {
                             mode: "replay",
                             done: false,
@@ -325,6 +359,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                             active_flows: state.flow_table.active_flows(),
                             flow_evictions: state.flow_table.evictions(),
                             flows: Vec::new(),
+                            flow_index_cell: Arc::new(OnceLock::new()),
+                            max_batch_us,
+                            p99_batch_us: 0,
                             reader: None,
                             nagg_path: Some(nagg_path.clone()),
                             nflw_path: Some(nflw_path.clone()),
@@ -383,6 +420,14 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 } else {
                     crate::flow_store::read_nflw(&nflw_path).unwrap_or(remaining_flows)
                 };
+                let flow_index_cell = Arc::new(OnceLock::new());
+                let _ = flow_index_cell.set(FlowIndex::build(flows.clone()));
+                let p99_batch_us = if batch_us_samples.is_empty() {
+                    0
+                } else {
+                    batch_us_samples.sort_unstable();
+                    batch_us_samples[((batch_us_samples.len() - 1) * 99) / 100]
+                };
                 let reader = if bytes_on_disk > 0 {
                     SegmentReader::open(&store_path).ok().map(Arc::new)
                 } else {
@@ -405,6 +450,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     active_flows,
                     flow_evictions,
                     flows,
+                    flow_index_cell,
+                    max_batch_us,
+                    p99_batch_us,
                     reader,
                     nagg_path: Some(nagg_path.clone()),
                     nflw_path: Some(nflw_path.clone()),

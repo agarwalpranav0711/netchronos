@@ -1074,6 +1074,8 @@ fn filter_mask<F: Fn(usize) -> bool>(words: &mut [u64], pred: F) -> bool {
 }
 
 /// Walks an unsealed or crashed `.nchr` v1 segment, truncates any corrupt tail, and seals it with Footer + Trailer.
+///
+/// Idempotent: calling this on an already valid sealed segment returns `truncated_tail_bytes = 0` without modifying the file.
 pub fn recover_and_seal_segment(path: impl AsRef<Path>) -> Result<RecoveryReport, StoreError> {
     let path = path.as_ref();
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -1084,6 +1086,15 @@ pub fn recover_and_seal_segment(path: impl AsRef<Path>) -> Result<RecoveryReport
     let mut hdr_buf = [0u8; FILE_HEADER_LEN];
     read_exact_at(&file, 0, &mut hdr_buf)?;
     let _hdr = FileHeader::decode(&hdr_buf)?;
+
+    if let Ok(Some((blocks, _))) = try_read_footer(&file, file_len) {
+        let total_packets: u64 = blocks.iter().map(|b| u64::from(b.packet_count)).sum();
+        return Ok(RecoveryReport {
+            recovered_blocks: blocks.len(),
+            total_packets,
+            truncated_tail_bytes: 0,
+        });
+    }
 
     let (mut blocks, last_good_end) = scan_valid_blocks(&file, file_len)?;
     let truncated_tail_bytes = file_len.saturating_sub(last_good_end);
@@ -1199,8 +1210,13 @@ fn try_read_footer(
         u64::from_le_bytes([tr[8], tr[9], tr[10], tr[11], tr[12], tr[13], tr[14], tr[15]]);
     let block_count = u32::from_le_bytes([tr[16], tr[17], tr[18], tr[19]]) as usize;
 
-    let expected_footer_len =
-        (FOOTER_HEADER_LEN + block_count * FOOTER_ENTRY_LEN + FOOTER_TAIL_LEN) as u64;
+    let expected_entries_bytes = block_count
+        .checked_mul(FOOTER_ENTRY_LEN)
+        .ok_or(StoreError::CorruptLayout("footer block_count overflow"))?;
+    let expected_footer_len = (FOOTER_HEADER_LEN as u64)
+        .checked_add(expected_entries_bytes as u64)
+        .and_then(|v| v.checked_add(FOOTER_TAIL_LEN as u64))
+        .ok_or(StoreError::CorruptLayout("footer length overflow"))?;
     if footer_offset < FILE_HEADER_LEN as u64
         || footer_len != expected_footer_len
         || footer_offset.checked_add(footer_len) != Some(file_len - TRAILER_LEN as u64)
@@ -1409,4 +1425,293 @@ fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         done += n;
     }
     Ok(())
+}
+
+/// Validates and decodes an untrusted in-memory byte slice as either a full `.nchr` v1 segment OR a standalone block.
+///
+/// Designed for zero-temp-file fuzzing (`fuzz_decode_nchr`): enforces all CRCs and allocation caps before allocating.
+pub fn validate_and_decode_nchr_slice(raw: &[u8]) -> Result<usize, StoreError> {
+    if raw.len() < FILE_HEADER_LEN {
+        return Err(StoreError::Truncated("slice shorter than 64B"));
+    }
+
+    if raw.starts_with(&crate::store::format::BLOCK_MAGIC) {
+        return decode_single_block_slice(raw).map(|b| b.packet_count as usize);
+    }
+
+    let hdr_arr: &[u8; FILE_HEADER_LEN] = raw[..FILE_HEADER_LEN]
+        .try_into()
+        .map_err(|_| StoreError::Truncated("header"))?;
+    let _hdr = FileHeader::decode(hdr_arr)?;
+
+    // Exercise trailer/footer parsing if present at EOF
+    if raw.len() >= FILE_HEADER_LEN + TRAILER_LEN {
+        let tr = &raw[raw.len() - TRAILER_LEN..];
+        if tr[28..32] == TRAILER_MAGIC {
+            let expected_tr_crc = u32::from_le_bytes([tr[24], tr[25], tr[26], tr[27]]);
+            if crc32c::crc32c(&tr[0..24]) == expected_tr_crc {
+                let footer_offset =
+                    u64::from_le_bytes([tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6], tr[7]]);
+                let footer_len = u64::from_le_bytes([
+                    tr[8], tr[9], tr[10], tr[11], tr[12], tr[13], tr[14], tr[15],
+                ]);
+                let block_count = u32::from_le_bytes([tr[16], tr[17], tr[18], tr[19]]) as usize;
+                if let Some(entries_bytes) = block_count.checked_mul(FOOTER_ENTRY_LEN)
+                    && let Some(exp_len) = FOOTER_HEADER_LEN
+                        .checked_add(entries_bytes)
+                        .and_then(|v| v.checked_add(FOOTER_TAIL_LEN))
+                    && footer_len == exp_len as u64
+                    && footer_offset >= FILE_HEADER_LEN as u64
+                    && footer_offset.checked_add(footer_len)
+                        == Some((raw.len() - TRAILER_LEN) as u64)
+                {
+                    let fo = footer_offset as usize;
+                    let fl = footer_len as usize;
+                    let fbuf = &raw[fo..fo + fl];
+                    if fbuf.len() >= FOOTER_HEADER_LEN + FOOTER_TAIL_LEN
+                        && fbuf[0..4] == FOOTER_MAGIC
+                    {
+                        let expected_fcrc = u32::from_le_bytes(
+                            fbuf[fbuf.len() - 8..fbuf.len() - 4]
+                                .try_into()
+                                .unwrap_or([0; 4]),
+                        );
+                        if crc32c::crc32c(&fbuf[..fbuf.len() - FOOTER_TAIL_LEN]) == expected_fcrc {
+                            for chunk in fbuf[FOOTER_HEADER_LEN..fbuf.len() - FOOTER_TAIL_LEN]
+                                .chunks_exact(FOOTER_ENTRY_LEN)
+                            {
+                                let _ = BlockIndexEntry::decode(chunk)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut off = FILE_HEADER_LEN;
+    let mut total_rows = 0usize;
+    while off.saturating_add(BLOCK_PREAMBLE_LEN) <= raw.len() {
+        let Ok(blk) = decode_single_block_slice(&raw[off..]) else {
+            break;
+        };
+        let pre_arr: &[u8; BLOCK_PREAMBLE_LEN] = raw[off..off + BLOCK_PREAMBLE_LEN]
+            .try_into()
+            .map_err(|_| StoreError::Truncated("preamble"))?;
+        let pre = BlockPreamble::decode(pre_arr)?;
+        off = off.saturating_add(BLOCK_PREAMBLE_LEN + pre.body_padded_len as usize);
+        total_rows = total_rows.saturating_add(blk.packet_count as usize);
+    }
+    Ok(total_rows)
+}
+
+fn decode_single_block_slice(slice: &[u8]) -> Result<ColumnBlock, StoreError> {
+    if slice.len() < BLOCK_PREAMBLE_LEN {
+        return Err(StoreError::Truncated("block preamble"));
+    }
+    let pre_arr: &[u8; BLOCK_PREAMBLE_LEN] = slice[..BLOCK_PREAMBLE_LEN]
+        .try_into()
+        .map_err(|_| StoreError::Truncated("block preamble"))?;
+    let preamble = BlockPreamble::decode(pre_arr)?;
+    let total_block_bytes = BLOCK_PREAMBLE_LEN
+        .checked_add(preamble.body_padded_len as usize)
+        .ok_or(StoreError::BodyTooLarge(preamble.body_padded_len))?;
+    if slice.len() < total_block_bytes {
+        return Err(StoreError::Truncated("block body"));
+    }
+
+    let dir_bytes = usize::from(preamble.col_count) * COL_DIR_ENTRY_LEN;
+    let dir_slice = &slice[BLOCK_PREAMBLE_LEN..BLOCK_PREAMBLE_LEN + dir_bytes];
+    let entries = ColumnDirEntry::decode_all(dir_slice, &preamble)?;
+    let payload = &slice[BLOCK_PREAMBLE_LEN + dir_bytes..total_block_bytes];
+
+    let mut prev_abs_end = align8(BLOCK_PREAMBLE_LEN + dir_bytes);
+    if payload[..(prev_abs_end - BLOCK_PREAMBLE_LEN - dir_bytes)]
+        .iter()
+        .any(|&b| b != 0)
+    {
+        return Err(StoreError::CorruptLayout("non-zero directory padding"));
+    }
+
+    let base_off = BLOCK_PREAMBLE_LEN + dir_bytes;
+    let count = preamble.packet_count as usize;
+    let mut decoded_cols: [Option<DecodedCol>; ColId::COUNT] = Default::default();
+
+    for d in &entries {
+        let rel_start = (d.offset_in_block as usize) - base_off;
+        if rel_start > (prev_abs_end - base_off)
+            && payload[(prev_abs_end - base_off)..rel_start]
+                .iter()
+                .any(|&b| b != 0)
+        {
+            return Err(StoreError::CorruptLayout("non-zero inter-column padding"));
+        }
+        let rel_end = rel_start + (d.compressed_len as usize);
+        let chunk = &payload[rel_start..rel_end];
+        let actual_crc = crc32c::crc32c(chunk);
+        if actual_crc != d.col_crc32c {
+            return Err(StoreError::ColumnCrcMismatch {
+                col_id: d.col_id,
+                expected: d.col_crc32c,
+                actual: actual_crc,
+            });
+        }
+        let pad_end = align8(rel_end);
+        if pad_end > rel_end && payload[rel_end..pad_end].iter().any(|&b| b != 0) {
+            return Err(StoreError::CorruptLayout(
+                "non-zero trailing column padding",
+            ));
+        }
+        prev_abs_end = base_off + pad_end;
+
+        if let Some(col_id) = ColId::from_u16(d.col_id) {
+            let raw = decompress_if_needed(chunk, d.codec, d.uncompressed_len).map_err(|err| {
+                StoreError::Codec {
+                    col_id: d.col_id,
+                    err,
+                }
+            })?;
+            let col = decode_col_by_id(col_id, &raw, count, d.encoding).map_err(|err| {
+                StoreError::Codec {
+                    col_id: d.col_id,
+                    err,
+                }
+            })?;
+            decoded_cols[col_id as usize] = Some(col);
+        }
+    }
+
+    if prev_abs_end < total_block_bytes
+        && payload[(prev_abs_end - base_off)..].iter().any(|&b| b != 0)
+    {
+        return Err(StoreError::CorruptLayout("non-zero block trailing padding"));
+    }
+
+    Ok(ColumnBlock {
+        ts_min: preamble.ts_min,
+        ts_max: preamble.ts_max,
+        packet_count: preamble.packet_count,
+        ts_us: take_u64_decoded(&mut decoded_cols, ColId::TsUs)?,
+        wire_len: take_u32_decoded(&mut decoded_cols, ColId::WireLen)?,
+        payload_len: take_u32_decoded(&mut decoded_cols, ColId::PayloadLen)?,
+        src_ip: take_u32_decoded(&mut decoded_cols, ColId::SrcIp)?,
+        dst_ip: take_u32_decoded(&mut decoded_cols, ColId::DstIp)?,
+        seq: take_u32_decoded(&mut decoded_cols, ColId::Seq)?,
+        ack: take_u32_decoded(&mut decoded_cols, ColId::Ack)?,
+        flow_id: take_u32_decoded(&mut decoded_cols, ColId::FlowId)?,
+        src_port: take_u16_decoded(&mut decoded_cols, ColId::SrcPort)?,
+        dst_port: take_u16_decoded(&mut decoded_cols, ColId::DstPort)?,
+        window: take_u16_decoded(&mut decoded_cols, ColId::Window)?,
+        cap_len: take_u16_decoded(&mut decoded_cols, ColId::CapLen)?,
+        proto: take_u8_decoded(&mut decoded_cols, ColId::Proto)?,
+        tcp_flags: take_u8_decoded(&mut decoded_cols, ColId::TcpFlags)?,
+        meta_flags: take_u8_decoded(&mut decoded_cols, ColId::MetaFlags)?,
+        derived_flags: take_u8_decoded(&mut decoded_cols, ColId::DerivedFlags)?,
+        ttl: take_u8_decoded(&mut decoded_cols, ColId::Ttl)?,
+        dns_rcode: take_u8_decoded(&mut decoded_cols, ColId::DnsRcode)?,
+    })
+}
+
+/// Multi-segment query reader supporting cross-seam `(cursor_ts, cursor_seq)` pagination and open-handle retention safety.
+#[derive(Debug, Clone, Default)]
+pub struct MultiSegmentReader {
+    segments: Vec<Arc<SegmentReader>>,
+    seg_row_bases: Vec<u32>,
+}
+
+impl MultiSegmentReader {
+    pub fn new(segments: Vec<Arc<SegmentReader>>) -> Self {
+        let mut seg_row_bases = Vec::with_capacity(segments.len());
+        let mut acc = 0u32;
+        for seg in &segments {
+            seg_row_bases.push(acc);
+            let seg_rows: u32 = seg.blocks().iter().map(|b| b.packet_count).sum();
+            acc = acc.saturating_add(seg_rows);
+        }
+        Self {
+            segments,
+            seg_row_bases,
+        }
+    }
+
+    pub fn segments(&self) -> &[Arc<SegmentReader>] {
+        &self.segments
+    }
+
+    /// Scans `[t0, t1]` seamlessly across all active segments using global `(ts_us, global_seq)` keyset cursoring.
+    pub fn scan_ast_cursor_with_cancel<F: FnMut() -> bool>(
+        &self,
+        t0: u64,
+        t1: u64,
+        filter: &FilterAst,
+        cursor: Option<(u64, u32)>,
+        limit: usize,
+        mut is_cancelled: F,
+    ) -> Result<CursorScanResult, StoreError> {
+        if limit == 0 || t0 > t1 || self.segments.is_empty() {
+            return Ok(CursorScanResult {
+                rows: Vec::new(),
+                has_more: false,
+                next_cursor_ts_us: 0,
+                next_cursor_seq: 0,
+                scanned_blocks: 0,
+            });
+        }
+
+        let target_take = limit.saturating_add(1);
+        let mut all_rows = Vec::with_capacity(limit.min(4_096));
+        let mut total_scanned_blocks = 0u64;
+
+        for (seg_idx, seg) in self.segments.iter().enumerate() {
+            if is_cancelled() {
+                return Err(StoreError::Cancelled);
+            }
+            let base_seq = self.seg_row_bases[seg_idx];
+            // Adjust incoming global cursor to segment-local seq only if cursor falls before or inside this segment.
+            let local_cursor = cursor.map(|(cts, cseq)| (cts, cseq.saturating_sub(base_seq)));
+            let remaining = target_take.saturating_sub(all_rows.len());
+            if remaining == 0 {
+                break;
+            }
+            let res = seg.scan_ast_cursor_with_cancel(
+                t0,
+                t1,
+                filter,
+                local_cursor,
+                remaining,
+                &mut is_cancelled,
+            )?;
+            total_scanned_blocks = total_scanned_blocks.saturating_add(res.scanned_blocks);
+            for mut r in res.rows {
+                r.global_seq = base_seq.saturating_add(r.global_seq);
+                all_rows.push(r);
+                if all_rows.len() >= target_take {
+                    break;
+                }
+            }
+            if all_rows.len() >= target_take {
+                break;
+            }
+        }
+
+        let has_more = all_rows.len() > limit;
+        if has_more {
+            all_rows.truncate(limit);
+        }
+        let (next_cursor_ts_us, next_cursor_seq) = if has_more {
+            all_rows
+                .last()
+                .map_or((0, 0), |last| (last.row.meta.ts_us, last.global_seq))
+        } else {
+            (0, 0)
+        };
+
+        Ok(CursorScanResult {
+            rows: all_rows,
+            has_more,
+            next_cursor_ts_us,
+            next_cursor_seq,
+            scanned_blocks: total_scanned_blocks,
+        })
+    }
 }

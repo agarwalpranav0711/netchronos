@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use nc_engine::filter::{FilterAst, FilterClause};
 use nc_engine::flow::FlowSummary;
-use nc_engine::flow_store::{FlowSort, query_top_flows};
+use nc_engine::flow_store::FlowSort;
 use nc_engine::pipeline::StoreSnapshot;
 use nc_engine::rollup::{AggBucket, RESOLUTIONS_US};
 use nc_engine::store::StoreError;
@@ -726,8 +726,9 @@ async fn get_flows(
     }
 
     let is_sealed = snap.sealed_before_ts_us > 0 && to <= snap.sealed_before_ts_us;
-    let total_flows = snap.flows.len();
-    let top_flows = query_top_flows(&snap.flows, from, to, &filter, sort, top);
+    let fi = snap.flow_index();
+    let total_flows = fi.len();
+    let top_flows = fi.query_top(from, to, &filter, sort, top);
     let resp = FlowsResponse {
         flows: top_flows.iter().map(FlowJson::from).collect(),
         total_flows,
@@ -792,7 +793,7 @@ async fn get_flow_detail(
     AxumPath(flow_id): AxumPath<u32>,
 ) -> Response {
     let snap = state.snapshot.load();
-    let Some(flow) = snap.flows.iter().find(|f| f.flow_id == flow_id) else {
+    let Some(flow) = snap.flow_index().get_by_id(flow_id) else {
         return api_error(
             StatusCode::NOT_FOUND,
             "FLOW_NOT_FOUND",

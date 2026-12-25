@@ -41,3 +41,31 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_decode_nchr"
+path = "fuzz_targets/fuzz_decode_nchr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pcap_reader"
+path = "fuzz_targets/fuzz_pcap_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_nagg_reader"
+path = "fuzz_targets/fuzz_nagg_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_nflw_reader"
+path = "fuzz_targets/fuzz_nflw_reader.rs"
+test = false
+doc = false
+bench = false
+

@@ -1,8 +1,9 @@
-//! Streaming binary `.nflw` persistence for evicted and active [`FlowSummary`] records.
+//! Streaming binary `.nflw` persistence and indexed top-N querying for [`FlowSummary`] records.
 
 use crate::filter::FilterAst;
 use crate::flow::{FlowSummary, NormalizedFlowKey, flow_flags};
 use crate::store::StoreError;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -12,7 +13,8 @@ const NFLW_VERSION: u16 = 1;
 const NFLW_HEADER_LEN: usize = 24;
 const FLOW_RECORD_LEN: usize = 112;
 const NFLW_TRAILER_LEN: usize = 8;
-const MAX_FLOW_RECORDS_READ: u64 = 20_000_000;
+const MAX_FLOW_RECORDS_READ: u64 = 4_000_000;
+const MAX_NFLW_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 const FLAG_HAS_SRTT: u8 = 1 << 7;
 
@@ -33,6 +35,16 @@ impl FlowSort {
             "retx" => Ok(Self::Retx),
             "rtt_p99" => Ok(Self::RttP99),
             _ => Err("sort must be one of bytes|packets|retx|rtt_p99"),
+        }
+    }
+
+    #[inline]
+    fn primary_score(self, f: &FlowSummary) -> u64 {
+        match self {
+            Self::Bytes => f.total_bytes(),
+            Self::Packets => f.total_packets(),
+            Self::Retx => f.total_retx(),
+            Self::RttP99 => u64::from(f.rtt_p99_est_us()),
         }
     }
 }
@@ -106,9 +118,26 @@ pub fn read_nflw(path: &Path) -> Result<Vec<FlowSummary>, StoreError> {
             "nflw file shorter than header + trailer",
         ));
     }
+    if file_len > MAX_NFLW_FILE_BYTES {
+        return Err(StoreError::CorruptLayout("nflw file exceeds 512 MiB cap"));
+    }
+    let mut raw = vec![0u8; file_len as usize];
+    file.read_exact(&mut raw)?;
+    decode_nflw_bytes(&raw)
+}
 
-    let mut header = [0u8; NFLW_HEADER_LEN];
-    file.read_exact(&mut header)?;
+/// Validates and decodes an in-memory `.nflw` byte buffer without trusting unvalidated lengths.
+pub fn decode_nflw_bytes(raw: &[u8]) -> Result<Vec<FlowSummary>, StoreError> {
+    if raw.len() < NFLW_HEADER_LEN + NFLW_TRAILER_LEN {
+        return Err(StoreError::Truncated(
+            "nflw buffer shorter than header + trailer",
+        ));
+    }
+    if (raw.len() as u64) > MAX_NFLW_FILE_BYTES {
+        return Err(StoreError::CorruptLayout("nflw buffer exceeds 512 MiB cap"));
+    }
+
+    let header = &raw[0..NFLW_HEADER_LEN];
     if header[0..4] != NFLW_MAGIC {
         return Err(StoreError::InvalidFileMagic(
             header[0..4].try_into().unwrap_or([0; 4]),
@@ -125,21 +154,24 @@ pub fn read_nflw(path: &Path) -> Result<Vec<FlowSummary>, StoreError> {
     let expected_body_len = count
         .checked_mul(FLOW_RECORD_LEN as u64)
         .ok_or(StoreError::CorruptLayout("nflw body size overflow"))?;
-    if (NFLW_HEADER_LEN as u64) + expected_body_len + (NFLW_TRAILER_LEN as u64) != file_len {
-        return Err(StoreError::Truncated("nflw file size mismatch"));
+    let expected_total = (NFLW_HEADER_LEN as u64)
+        .checked_add(expected_body_len)
+        .and_then(|v| v.checked_add(NFLW_TRAILER_LEN as u64))
+        .ok_or(StoreError::CorruptLayout("nflw total size overflow"))?;
+    if expected_total != raw.len() as u64 {
+        return Err(StoreError::Truncated("nflw buffer size mismatch"));
     }
 
-    let mut body = vec![0u8; expected_body_len as usize];
-    file.read_exact(&mut body)?;
-    let mut trailer = [0u8; NFLW_TRAILER_LEN];
-    file.read_exact(&mut trailer)?;
+    let body_end = NFLW_HEADER_LEN + (expected_body_len as usize);
+    let body = &raw[NFLW_HEADER_LEN..body_end];
+    let trailer = &raw[body_end..];
 
     let expected_body_crc = u32::from_le_bytes(trailer[0..4].try_into().unwrap_or([0; 4]));
     let expected_hdr_crc = u32::from_le_bytes(trailer[4..8].try_into().unwrap_or([0; 4]));
-    if crc32c::crc32c(&header) != expected_hdr_crc {
+    if crc32c::crc32c(header) != expected_hdr_crc {
         return Err(StoreError::CorruptLayout("nflw header crc mismatch"));
     }
-    if crc32c::crc32c(&body) != expected_body_crc {
+    if crc32c::crc32c(body) != expected_body_crc {
         return Err(StoreError::CorruptLayout("nflw body crc mismatch"));
     }
 
@@ -153,6 +185,134 @@ pub fn read_nflw(path: &Path) -> Result<Vec<FlowSummary>, StoreError> {
     Ok(out)
 }
 
+/// Time-indexed flow summary table avoiding full-vector copies and full sorts on `/api/v1/flows`.
+#[derive(Debug, Clone, Default)]
+pub struct FlowIndex {
+    flows: Vec<FlowSummary>,
+    max_last_ts_prefix: Vec<u64>,
+    by_id: HashMap<u32, usize>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct HeapCandidate {
+    primary: u64,
+    bytes: u64,
+    flow_id: u32,
+    idx: usize,
+}
+
+// Ordered so BinaryHeap pops the *worst* among the kept top-N (smallest primary, smallest bytes, largest flow_id).
+impl Ord for HeapCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .primary
+            .cmp(&self.primary)
+            .then_with(|| other.bytes.cmp(&self.bytes))
+            .then_with(|| self.flow_id.cmp(&other.flow_id))
+    }
+}
+
+impl PartialOrd for HeapCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl FlowIndex {
+    /// Builds an interval-prunable index (`first_ts_us` sorted + `max_last_ts_prefix` + `flow_id` map).
+    pub fn build(mut flows: Vec<FlowSummary>) -> Self {
+        flows.sort_unstable_by(|a, b| {
+            a.first_ts_us
+                .cmp(&b.first_ts_us)
+                .then_with(|| a.flow_id.cmp(&b.flow_id))
+        });
+        let mut max_last_ts_prefix = Vec::with_capacity(flows.len());
+        let mut by_id = HashMap::with_capacity(flows.len());
+        let mut max_last = 0u64;
+        for (idx, f) in flows.iter().enumerate() {
+            max_last = max_last.max(f.last_ts_us);
+            max_last_ts_prefix.push(max_last);
+            by_id.insert(f.flow_id, idx);
+        }
+        Self {
+            flows,
+            max_last_ts_prefix,
+            by_id,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.flows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+    }
+
+    pub fn flows(&self) -> &[FlowSummary] {
+        &self.flows
+    }
+
+    pub fn get_by_id(&self, flow_id: u32) -> Option<&FlowSummary> {
+        self.by_id.get(&flow_id).map(|&idx| &self.flows[idx])
+    }
+
+    /// Queries top-N flows overlapping `[from, to]` via binary search + `max_last_ts_prefix` early break
+    /// and a bounded heap of size `<= top` (clones only the final winners).
+    pub fn query_top(
+        &self,
+        from: u64,
+        to: u64,
+        filter: &FilterAst,
+        sort: FlowSort,
+        top: usize,
+    ) -> Vec<FlowSummary> {
+        if top == 0 || from > to || self.flows.is_empty() {
+            return Vec::new();
+        }
+        let hi = self.flows.partition_point(|f| f.first_ts_us <= to);
+        let mut heap: BinaryHeap<HeapCandidate> = BinaryHeap::with_capacity(top + 1);
+        let has_filter = !filter.is_empty();
+
+        let mut i = hi;
+        while i > 0 {
+            i -= 1;
+            if self.max_last_ts_prefix[i] < from {
+                break;
+            }
+            let f = &self.flows[i];
+            if f.last_ts_us < from {
+                continue;
+            }
+            if has_filter && !filter.matches_flow(f) {
+                continue;
+            }
+            let cand = HeapCandidate {
+                primary: sort.primary_score(f),
+                bytes: f.total_bytes(),
+                flow_id: f.flow_id,
+                idx: i,
+            };
+            if heap.len() < top {
+                heap.push(cand);
+            } else if let Some(worst) = heap.peek()
+                && cand < *worst
+            {
+                // `cand < worst` under our Ord means `cand` has a *strictly better* rank than `worst`.
+                heap.pop();
+                heap.push(cand);
+            }
+        }
+
+        let mut winners = heap.into_vec();
+        winners.sort_unstable();
+        winners
+            .into_iter()
+            .map(|c| self.flows[c.idx].clone())
+            .collect()
+    }
+}
+
 /// Filters flows overlapping `[from, to]`, matches `filter`, sorts descending, and returns up to `top`.
 pub fn query_top_flows(
     flows: &[FlowSummary],
@@ -162,29 +322,38 @@ pub fn query_top_flows(
     sort: FlowSort,
     top: usize,
 ) -> Vec<FlowSummary> {
-    let mut matches: Vec<FlowSummary> = flows
-        .iter()
-        .filter(|f| f.last_ts_us >= from && f.first_ts_us <= to && filter.matches_flow(f))
-        .cloned()
-        .collect();
+    if top == 0 || from > to {
+        return Vec::new();
+    }
+    let mut heap: BinaryHeap<HeapCandidate> = BinaryHeap::with_capacity(top + 1);
+    let has_filter = !filter.is_empty();
 
-    matches.sort_unstable_by(|a, b| {
-        let ord = match sort {
-            FlowSort::Bytes => b.total_bytes().cmp(&a.total_bytes()),
-            FlowSort::Packets => b.total_packets().cmp(&a.total_packets()),
-            FlowSort::Retx => b
-                .total_retx()
-                .cmp(&a.total_retx())
-                .then_with(|| b.total_bytes().cmp(&a.total_bytes())),
-            FlowSort::RttP99 => b
-                .rtt_p99_est_us()
-                .cmp(&a.rtt_p99_est_us())
-                .then_with(|| b.total_bytes().cmp(&a.total_bytes())),
+    for (idx, f) in flows.iter().enumerate() {
+        if f.last_ts_us < from || f.first_ts_us > to {
+            continue;
+        }
+        if has_filter && !filter.matches_flow(f) {
+            continue;
+        }
+        let cand = HeapCandidate {
+            primary: sort.primary_score(f),
+            bytes: f.total_bytes(),
+            flow_id: f.flow_id,
+            idx,
         };
-        ord.then_with(|| a.flow_id.cmp(&b.flow_id))
-    });
-    matches.truncate(top);
-    matches
+        if heap.len() < top {
+            heap.push(cand);
+        } else if let Some(worst) = heap.peek()
+            && cand < *worst
+        {
+            heap.pop();
+            heap.push(cand);
+        }
+    }
+
+    let mut winners = heap.into_vec();
+    winners.sort_unstable();
+    winners.into_iter().map(|c| flows[c.idx].clone()).collect()
 }
 
 fn encode_flow_record(f: &FlowSummary) -> [u8; FLOW_RECORD_LEN] {
@@ -344,5 +513,62 @@ mod tests {
         assert!(read_nflw(&path).is_err());
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn flow_index_500k_top_query_matches_linear_and_prunes() {
+        let mut flows = Vec::with_capacity(500_000);
+        for i in 0..500_000u32 {
+            let t0 = u64::from(i) * 100;
+            flows.push(FlowSummary {
+                flow_id: i + 1,
+                key: NormalizedFlowKey {
+                    addr_lo: 0xC633_6401,
+                    addr_hi: 0xCB00_7101 + (i % 1024),
+                    port_lo: 10000 + (i % 50000) as u16,
+                    port_hi: 443,
+                    proto: 6,
+                },
+                first_ts_us: t0,
+                last_ts_us: t0 + 1_000,
+                syn_ts_us: None,
+                synack_ts_us: None,
+                synack_seq: 0,
+                packets: [10 + (i % 50), 5],
+                bytes: [u64::from((i * 131) % 90_000), 500],
+                retx_packets: [i % 7, 0],
+                retx_bytes: [u64::from(i % 7) * 100, 0],
+                ooo_packets: [0, 0],
+                dup_acks: [0, 0],
+                rsts: 0,
+                seen_dirs: 3,
+                saw_fin: false,
+                capture_gap: false,
+                handshake_retx: false,
+                irtt_us: None,
+                syn_to_synack_us: None,
+                synack_to_ack_us: None,
+                srtt_us: None,
+                rttvar_us: 0.0,
+                rtt_max_us: 100 + (i % 500),
+            });
+        }
+        let idx = FlowIndex::build(flows.clone());
+        let win_from = 25_000_000u64;
+        let win_to = 25_500_000u64;
+        let got = idx.query_top(win_from, win_to, &FilterAst::empty(), FlowSort::Bytes, 50);
+        let expected = query_top_flows(
+            &flows,
+            win_from,
+            win_to,
+            &FilterAst::empty(),
+            FlowSort::Bytes,
+            50,
+        );
+        assert_eq!(got.len(), 50);
+        let got_ids: Vec<u32> = got.iter().map(|f| f.flow_id).collect();
+        let exp_ids: Vec<u32> = expected.iter().map(|f| f.flow_id).collect();
+        assert_eq!(got_ids, exp_ids);
+        assert_eq!(idx.get_by_id(123_456).unwrap().flow_id, 123_456);
     }
 }

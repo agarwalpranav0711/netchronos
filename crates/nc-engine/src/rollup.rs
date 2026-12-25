@@ -370,6 +370,7 @@ pub struct MultiResRollup {
     sealed_before_ms: u64,
     late_packets: u64,
     sealed_1ms: Vec<AggBucket>,
+    live_sealed_1s: Vec<AggBucket>,
     sealed_10ms_sketches: Vec<(u64, RttSketch)>,
 }
 
@@ -388,6 +389,7 @@ impl MultiResRollup {
             sealed_before_ms: 0,
             late_packets: 0,
             sealed_1ms: Vec::new(),
+            live_sealed_1s: Vec::new(),
             sealed_10ms_sketches: Vec::new(),
         }
     }
@@ -470,6 +472,19 @@ impl MultiResRollup {
         }
     }
 
+    fn push_sealed_1ms(&mut self, b: AggBucket) {
+        let sec_ts = (b.ts_us / US_PER_SEC) * US_PER_SEC;
+        match self.live_sealed_1s.last_mut() {
+            Some(last) if last.ts_us == sec_ts => last.fold_from(&b),
+            _ => {
+                let mut sb = AggBucket::empty_at(sec_ts);
+                sb.fold_from(&b);
+                self.live_sealed_1s.push(sb);
+            }
+        }
+        self.sealed_1ms.push(b);
+    }
+
     fn seal_up_to(&mut self, new_seal_ms: u64) {
         let old = self.sealed_before_ms;
         if new_seal_ms <= old {
@@ -487,7 +502,9 @@ impl MultiResRollup {
                 })
                 .collect();
             drained.sort_unstable_by_key(|b| b.ts_us);
-            self.sealed_1ms.extend(drained);
+            for b in drained {
+                self.push_sealed_1ms(b);
+            }
 
             let seal_10ms = new_seal_ms / 10;
             let mut drained_sk: Vec<(u64, RttSketch)> = self
@@ -506,8 +523,9 @@ impl MultiResRollup {
                 let idx = (ms as usize) % WATERMARK_RING_MS;
                 let slot = &mut self.ring[idx];
                 if slot.occupied && slot.tick_ms == ms {
-                    self.sealed_1ms.push(slot.to_bucket());
+                    let b = slot.to_bucket();
                     slot.occupied = false;
+                    self.push_sealed_1ms(b);
                 }
                 if ms % 10 == 9 {
                     let tick_10ms = ms / 10;
@@ -556,9 +574,28 @@ impl MultiResRollup {
         build_pyramid(all_1ms, &all_sk, self.late_packets)
     }
 
-    /// Snapshots only the `1 s` view for mid-ingest `/status` / `/buckets` callers.
+    /// Snapshots only the `1 s` view in `O(sealed_1s + <= 2048 active)` without cloning `DDSketch`es.
     pub fn snapshot_1s(&self) -> Vec<Bucket1s> {
-        self.snapshot_pyramid().res_1s
+        let mut out = self.live_sealed_1s.clone();
+        let mut active: Vec<AggBucket> = self
+            .ring
+            .iter()
+            .filter(|s| s.occupied)
+            .map(|s| s.to_bucket())
+            .collect();
+        active.sort_unstable_by_key(|b| b.ts_us);
+        for b in active {
+            let sec_ts = (b.ts_us / US_PER_SEC) * US_PER_SEC;
+            match out.last_mut() {
+                Some(last) if last.ts_us == sec_ts => last.fold_from(&b),
+                _ => {
+                    let mut sb = AggBucket::empty_at(sec_ts);
+                    sb.fold_from(&b);
+                    out.push(sb);
+                }
+            }
+        }
+        out
     }
 
     /// Finalizes all remaining slots in the active watermark ring and builds the full pyramid.
@@ -821,6 +858,20 @@ pub fn read_nagg(path: &Path) -> Result<MultiResPyramid, StoreError> {
 
     let mut raw = vec![0u8; file_len as usize];
     file.read_exact(&mut raw)?;
+    decode_nagg_bytes(&raw)
+}
+
+/// Validates and decodes an in-memory `.nagg` buffer with strict length/overflow checks and CRC32C.
+pub fn decode_nagg_bytes(raw: &[u8]) -> Result<MultiResPyramid, StoreError> {
+    if raw.len() < NAGG_HEADER_LEN + 4 {
+        return Err(StoreError::Truncated(
+            "nagg buffer shorter than header + crc",
+        ));
+    }
+    if raw.len() > 512 * 1024 * 1024 {
+        return Err(StoreError::CorruptLayout("nagg buffer exceeds 512 MiB cap"));
+    }
+
     let split_at = raw.len() - 4;
     let stored_crc = u32::from_le_bytes(raw[split_at..].try_into().unwrap_or([0; 4]));
     let actual_crc = crc32c::crc32c(&raw[..split_at]);
@@ -844,8 +895,10 @@ pub fn read_nagg(path: &Path) -> Result<MultiResPyramid, StoreError> {
         ));
     }
     let late_packets = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
-    let payload_len = u64::from_le_bytes(raw[16..24].try_into().unwrap_or([0; 8])) as usize;
-    if NAGG_HEADER_LEN + payload_len != split_at {
+    let payload_len_u64 = u64::from_le_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
+    let payload_len = usize::try_from(payload_len_u64)
+        .map_err(|_| StoreError::CorruptLayout("nagg payload_len overflow"))?;
+    if NAGG_HEADER_LEN.checked_add(payload_len) != Some(split_at) {
         return Err(StoreError::CorruptLayout("nagg payload_len mismatch"));
     }
 

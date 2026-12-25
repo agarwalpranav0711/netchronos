@@ -3,12 +3,15 @@
 pub mod codec;
 pub mod format;
 pub mod reader;
+pub mod segment_ring;
 
 pub use format::{BlockIndexEntry, ColId, StoreError};
 pub use reader::{
-    ColumnBlock, CursorScanResult, CursorScanRow, QueryFilter, RecoveryReport, ScannedRow,
-    SegmentReader, find_blocks_range, recover_and_seal_segment,
+    ColumnBlock, CursorScanResult, CursorScanRow, MultiSegmentReader, QueryFilter, RecoveryReport,
+    ScannedRow, SegmentReader, find_blocks_range, recover_and_seal_segment,
+    validate_and_decode_nchr_slice,
 };
+pub use segment_ring::{MultiSegmentWriter, RotationConfig, SealedSegmentInfo};
 
 use crate::store::codec::{
     CodecScratch, ColEncoding, CompressionCodec, encode_ts_u64, encode_u8_adaptive,
