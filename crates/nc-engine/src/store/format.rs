@@ -24,6 +24,8 @@ pub const FOOTER_TAIL_LEN: usize = 8;
 pub const TRAILER_MAGIC: [u8; 4] = *b"NHCE";
 pub const TRAILER_LEN: usize = 32;
 
+pub const FLAG_IP_ANONYMIZED: u32 = 1 << 0;
+
 pub const MAX_BLOCK_ROWS: usize = 65_536;
 pub const MAX_COL_COUNT: usize = 64;
 pub const MAX_BLOCK_BODY_BYTES: usize = 16 * 1024 * 1024;

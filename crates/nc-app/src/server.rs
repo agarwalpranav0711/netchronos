@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
+use nc_engine::detect::{IncidentKind, IncidentRecord};
 use nc_engine::filter::{FilterAst, FilterClause};
 use nc_engine::flow::FlowSummary;
 use nc_engine::flow_store::FlowSort;
@@ -130,6 +131,7 @@ pub fn build_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
         .route("/api/v1/flows/{flow_id}", get(get_flow_detail))
         .route("/api/v1/flows/{flow_id}/packets", get(get_flow_packets))
         .route("/api/v1/packets", get(get_packets))
+        .route("/api/v1/incidents", get(get_incidents))
         .route("/api/v1/export.pcap", get(get_export_pcap))
         .route("/api/{*rest}", get(api_not_found))
         .with_state(state.clone());
@@ -206,9 +208,18 @@ struct ReasonCounts {
 }
 
 #[derive(Serialize)]
+struct DetectorStatusJson {
+    warmup_done: bool,
+    capture_mode: &'static str,
+    incident_count: usize,
+}
+
+#[derive(Serialize)]
 struct StatusResponse {
     mode: &'static str,
     done: bool,
+    anonymized: bool,
+    anonymize_mode: &'static str,
     packets_read: u64,
     parsed: u64,
     ignored: ReasonCounts,
@@ -223,6 +234,7 @@ struct StatusResponse {
     active_flows: usize,
     flow_evictions: u64,
     late_packets: u64,
+    detector: DetectorStatusJson,
 }
 
 fn build_reason_map(total: u64, names: &[&'static str], counts: &[u64]) -> ReasonCounts {
@@ -241,6 +253,8 @@ async fn get_status(State(state): State<AppState>) -> Response {
     let body = StatusResponse {
         mode: snap.mode,
         done: snap.done,
+        anonymized: snap.anonymized,
+        anonymize_mode: snap.anonymize_mode,
         packets_read: c.total_read,
         parsed: c.parsed_ok,
         ignored: build_reason_map(c.ignored_total(), &IgnoredProto::NAMES, &c.ignored),
@@ -255,6 +269,11 @@ async fn get_status(State(state): State<AppState>) -> Response {
         active_flows: snap.active_flows,
         flow_evictions: snap.flow_evictions,
         late_packets: snap.pyramid.late_packets,
+        detector: DetectorStatusJson {
+            warmup_done: snap.detector_warmed_up,
+            capture_mode: snap.detector_mode.as_str(),
+            incident_count: snap.incidents.len(),
+        },
     };
     (
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -803,6 +822,238 @@ async fn get_flow_detail(
     (
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(FlowJson::from(flow)),
+    )
+        .into_response()
+}
+
+const DEFAULT_INCIDENTS_LIMIT: usize = 200;
+const MAX_INCIDENTS_LIMIT: usize = 2_000;
+
+#[derive(Serialize)]
+struct IncidentOffenderJson {
+    kind: &'static str,
+    label: String,
+    ip: String,
+    flow_id: Option<u32>,
+    count: u64,
+}
+
+#[derive(Serialize)]
+struct IncidentJson {
+    id: u64,
+    kind: &'static str,
+    severity: &'static str,
+    start_ts_us: u64,
+    end_ts_us: u64,
+    peak_ts_us: u64,
+    peak_value: f64,
+    threshold_value: f64,
+    baseline_median: f64,
+    capture_mode: &'static str,
+    offenders: Vec<IncidentOffenderJson>,
+    summary: String,
+}
+
+impl From<&IncidentRecord> for IncidentJson {
+    fn from(inc: &IncidentRecord) -> Self {
+        let offenders = inc
+            .offenders
+            .iter()
+            .map(|o| {
+                let ip = Ipv4Addr::from(o.ip_u32).to_string();
+                let (kind, label, flow_id) = if o.is_flow_id {
+                    ("flow", format!("flow #{} ({ip})", o.key), Some(o.key))
+                } else {
+                    ("ip", ip.clone(), None)
+                };
+                IncidentOffenderJson {
+                    kind,
+                    label,
+                    ip,
+                    flow_id,
+                    count: o.count,
+                }
+            })
+            .collect();
+        Self {
+            id: inc.id,
+            kind: inc.kind.as_str(),
+            severity: inc.severity.as_str(),
+            start_ts_us: inc.start_ts_us,
+            end_ts_us: inc.end_ts_us,
+            peak_ts_us: inc.peak_ts_us,
+            peak_value: inc.peak_value,
+            threshold_value: inc.threshold_value,
+            baseline_median: inc.baseline_median,
+            capture_mode: inc.capture_mode.as_str(),
+            offenders,
+            summary: inc.summary.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct IncidentsResponse {
+    incidents: Vec<IncidentJson>,
+    total_incidents: usize,
+    detector_mode: &'static str,
+    warmup_done: bool,
+    caveat: &'static str,
+}
+
+async fn get_incidents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let pairs = match parse_query_pairs(raw_query.as_deref()) {
+        Ok(p) => p,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "INVALID_QUERY", msg),
+    };
+
+    let mut from: Option<u64> = None;
+    let mut to: Option<u64> = None;
+    let mut kinds_filter: Option<Vec<IncidentKind>> = None;
+    let mut limit: usize = DEFAULT_INCIDENTS_LIMIT;
+
+    for (k, v) in pairs {
+        match k.as_str() {
+            "from" => match v.parse::<u64>() {
+                Ok(n) => from = Some(n),
+                Err(_) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_QUERY",
+                        "invalid u64 for 'from'",
+                    );
+                }
+            },
+            "to" => match v.parse::<u64>() {
+                Ok(n) => to = Some(n),
+                Err(_) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_QUERY",
+                        "invalid u64 for 'to'",
+                    );
+                }
+            },
+            "kind" if !v.trim().is_empty() => {
+                let mut parsed = Vec::new();
+                for part in v.split(',') {
+                    let trimmed = part.trim();
+                    if let Some(kind) = IncidentKind::parse(trimmed) {
+                        parsed.push(kind);
+                    } else {
+                        return api_error(
+                            StatusCode::BAD_REQUEST,
+                            "INVALID_QUERY",
+                            format!("unsupported incident kind '{trimmed}'"),
+                        );
+                    }
+                }
+                kinds_filter = Some(parsed);
+            }
+            "limit" => match v.parse::<usize>() {
+                Ok(n) if (1..=MAX_INCIDENTS_LIMIT).contains(&n) => limit = n,
+                _ => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_QUERY",
+                        format!("'limit' must be 1..={MAX_INCIDENTS_LIMIT}"),
+                    );
+                }
+            },
+            _ => {}
+        }
+    }
+
+    let snap = state.snapshot.load();
+    let from = from.or(snap.min_ts_us).unwrap_or(0);
+    let to = to.or(snap.max_ts_us).unwrap_or(u64::MAX);
+    if from > to {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_QUERY",
+            "'from' must be <= 'to'",
+        );
+    }
+
+    let mut matched = Vec::new();
+    for inc in &snap.incidents {
+        if inc.end_ts_us < from || inc.start_ts_us > to {
+            continue;
+        }
+        if let Some(ref allow) = kinds_filter
+            && !allow.contains(&inc.kind)
+        {
+            continue;
+        }
+        matched.push(inc);
+        if matched.len() >= limit {
+            break;
+        }
+    }
+
+    let resp = IncidentsResponse {
+        incidents: matched.iter().copied().map(IncidentJson::from).collect(),
+        total_incidents: snap.incidents.len(),
+        detector_mode: snap.detector_mode.as_str(),
+        warmup_done: snap.detector_warmed_up,
+        caveat: "heuristic marker, not attack attribution",
+    };
+
+    let is_sealed = snap.sealed_before_ts_us > 0 && to <= snap.sealed_before_ts_us;
+    if is_sealed {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for inc in &matched {
+            h ^= inc.id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = h.rotate_left(13) ^ inc.end_ts_us;
+        }
+        let etag = format!("\"incidents-{from}-{to}-{limit}-{h:016x}\"");
+        if let Some(inm) = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            && etag_matches(inm, &etag)
+        {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, max-age=31536000, immutable"),
+                    ),
+                    (
+                        header::ETAG,
+                        HeaderValue::from_str(&etag)
+                            .unwrap_or_else(|_| HeaderValue::from_static("\"incidents\"")),
+                    ),
+                ],
+                Body::empty(),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::OK,
+            [
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=31536000, immutable"),
+                ),
+                (
+                    header::ETAG,
+                    HeaderValue::from_str(&etag)
+                        .unwrap_or_else(|_| HeaderValue::from_static("\"incidents\"")),
+                ),
+            ],
+            Json(resp),
+        )
+            .into_response();
+    }
+
+    (
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(resp),
     )
         .into_response()
 }
@@ -1393,6 +1644,9 @@ mod tests {
     use axum::body::to_bytes;
     use axum::http::Method;
     use nc_engine::capture::PcapReader;
+    use nc_engine::detect::{
+        CaptureVisibility, IncidentKind, IncidentRecord, OffenderEntry, Severity,
+    };
     use nc_engine::pipeline::{PipelineConfig, spawn_replay_pipeline};
     use nc_engine::rollup::Bucket1s;
     use nc_parse::{LinkType, ParseOutcome, parse_packet};
@@ -1459,6 +1713,43 @@ mod tests {
         let mut snap = StoreSnapshot {
             done,
             buckets,
+            incidents: vec![
+                IncidentRecord {
+                    id: 1,
+                    kind: IncidentKind::SynFlood,
+                    severity: Severity::Crit,
+                    start_ts_us: 1_766_534_401_000_000,
+                    end_ts_us: 1_766_534_401_999_999,
+                    peak_ts_us: 1_766_534_401_000_000,
+                    peak_value: 800.0,
+                    threshold_value: 200.0,
+                    baseline_median: 4.0,
+                    capture_mode: CaptureVisibility::Bidirectional,
+                    offenders: vec![OffenderEntry {
+                        key: 0xC633_6405,
+                        ip_u32: 0xC633_6405,
+                        count: 800,
+                        is_flow_id: false,
+                    }],
+                    summary: "synthetic syn spike".to_string(),
+                },
+                IncidentRecord {
+                    id: 2,
+                    kind: IncidentKind::RstStorm,
+                    severity: Severity::Warn,
+                    start_ts_us: 1_766_534_402_000_000,
+                    end_ts_us: 1_766_534_402_999_999,
+                    peak_ts_us: 1_766_534_402_000_000,
+                    peak_value: 90.0,
+                    threshold_value: 50.0,
+                    baseline_median: 2.0,
+                    capture_mode: CaptureVisibility::WarmupFloor,
+                    offenders: vec![],
+                    summary: "synthetic rst storm".to_string(),
+                },
+            ],
+            detector_mode: CaptureVisibility::Bidirectional,
+            detector_warmed_up: true,
             min_ts_us: Some(1_766_534_400_000_000),
             max_ts_us: Some(1_766_534_402_000_000),
             sealed_before_ts_us: if done { 1_766_534_402_000_001 } else { 0 },
@@ -1525,6 +1816,9 @@ mod tests {
             "/api/v1/packets?from=0&to=100&limit=50001",
             "/api/v1/flows?sort=bogus",
             "/api/v1/flows?top=201",
+            "/api/v1/incidents?kind=bogus",
+            "/api/v1/incidents?limit=2001",
+            "/api/v1/incidents?from=200&to=100",
         ] {
             let req = Request::builder()
                 .uri(uri)
@@ -1798,6 +2092,58 @@ mod tests {
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(store_path.with_extension("nagg"));
         let _ = std::fs::remove_file(store_path.with_extension("nflw"));
+    }
+
+    #[tokio::test]
+    async fn incidents_endpoint_filters_and_honors_etag_and_status_detector() {
+        let app = build_router(sample_state(true), None);
+
+        let st_req = Request::builder()
+            .uri("/api/v1/status")
+            .header(header::HOST, "127.0.0.1:7420")
+            .body(Body::empty())
+            .unwrap();
+        let st_resp = app.clone().oneshot(st_req).await.unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(st_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(st_json["detector"]["warmup_done"], true);
+        assert_eq!(st_json["detector"]["capture_mode"], "bidirectional");
+        assert_eq!(st_json["detector"]["incident_count"], 2);
+
+        let uri = "/api/v1/incidents?kind=syn_flood";
+        let req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:7420")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 16 * 1024).await.unwrap()).unwrap();
+        assert_eq!(json["total_incidents"], 2);
+        assert_eq!(json["incidents"].as_array().unwrap().len(), 1);
+        assert_eq!(json["incidents"][0]["kind"], "syn_flood");
+        assert_eq!(json["caveat"], "heuristic marker, not attack attribution");
+
+        let req_304 = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:7420")
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req_304).await.unwrap().status(),
+            StatusCode::NOT_MODIFIED
+        );
     }
 
     #[test]

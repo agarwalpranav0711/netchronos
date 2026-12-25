@@ -3,11 +3,14 @@ import {
   buildExportPcapUrl,
   fetchFlowPackets,
   fetchFlows,
+  fetchIncidents,
   fetchRange,
   fetchStatus,
   selectLodResolutionUs,
   type FlowSortKey,
   type FlowSummaryJson,
+  type IncidentKind,
+  type IncidentRecordJson,
   type StatusResponse,
 } from "./api.ts";
 import {
@@ -67,10 +70,41 @@ function formatDerivedBadges(derived: number): string {
   return badges.join("");
 }
 
+function incidentBadgeInfo(kind: IncidentKind): { icon: string; color: string; label: string } {
+  switch (kind) {
+    case "syn_flood":
+      return { icon: "▲", color: "#fb923c", label: "SYN Flood" };
+    case "rst_storm":
+      return { icon: "◆", color: "#f43f5e", label: "RST Storm" };
+    case "retransmit_spike":
+      return { icon: "■", color: "#facc15", label: "RETX Spike" };
+    case "microburst":
+      return { icon: "●", color: "#e879f9", label: "Microburst" };
+    case "capture_drop":
+      return { icon: "✕", color: "#38bdf8", label: "Capture Drop" };
+  }
+}
+
 function updateHealthBar(st: StatusResponse): void {
   const pill = byId<HTMLElement>("mode-pill");
   pill.textContent = `${st.mode} • ${st.done ? "done" : "ingesting"}`;
   pill.className = st.done ? "pill ok" : "pill";
+
+  const anonPill = byId<HTMLElement>("anon-pill");
+  if (st.anonymized) {
+    anonPill.style.display = "inline-block";
+    anonPill.textContent = `anonymized (${st.anonymize_mode ?? "prefix"})`;
+    anonPill.className = "pill res";
+  } else {
+    anonPill.style.display = "none";
+  }
+
+  if (st.detector) {
+    const dp = byId<HTMLElement>("detector-mode-pill");
+    dp.textContent = st.detector.warmup_done
+      ? `${st.detector.capture_mode}`
+      : `warmup • ${st.detector.capture_mode}`;
+  }
 
   byId("m-parsed").textContent = st.parsed.toLocaleString();
   byId("m-ignored").textContent = st.ignored.total.toLocaleString();
@@ -95,6 +129,12 @@ async function boot(): Promise<void> {
   const btnExport = byId<HTMLAnchorElement>("btn-export");
   const btnExportFlow = byId<HTMLAnchorElement>("btn-export-flow");
   const btnLoadMore = byId<HTMLButtonElement>("btn-load-more");
+  const incCountLabel = byId<HTMLElement>("inc-count-label");
+  const incidentsList = byId<HTMLElement>("incidents-list");
+  const incSelectedLabel = byId<HTMLElement>("inc-selected-label");
+  const incExplain = byId<HTMLElement>("incident-explain");
+  const btnIncPrev = byId<HTMLButtonElement>("btn-inc-prev");
+  const btnIncNext = byId<HTMLButtonElement>("btn-inc-next");
 
   const coordinator = new BucketFetchCoordinator();
   let availableRes: number[] = [1_000, 10_000, 100_000, 1_000_000, 10_000_000];
@@ -119,6 +159,8 @@ async function boot(): Promise<void> {
   let drillHasMore = false;
   let drillNextCursorTs = 0n;
   let drillNextCursorSeq = 0;
+  let allIncidents: IncidentRecordJson[] = [];
+  let selectedIncidentIdx = -1;
 
   const updateExportHref = (): void => {
     btnExport.href = buildExportPcapUrl(activeWindowFrom, activeWindowTo, null);
@@ -329,6 +371,7 @@ async function boot(): Promise<void> {
     fromUs: number,
     toUs: number,
     sort: FlowSortKey = "bytes",
+    filterStr = "",
   ): Promise<void> => {
     activeWindowFrom = Math.max(0, Math.floor(fromUs));
     activeWindowTo = Math.max(activeWindowFrom, Math.ceil(toUs));
@@ -336,7 +379,9 @@ async function boot(): Promise<void> {
     inspector.classList.add("open");
     const rel0 = ((activeWindowFrom - captureMinUs) / 1_000_000).toFixed(2);
     const rel1 = ((activeWindowTo - captureMinUs) / 1_000_000).toFixed(2);
-    flowsWinLabel.textContent = `[+${rel0}s .. +${rel1}s]`;
+    flowsWinLabel.textContent = filterStr
+      ? `[+${rel0}s .. +${rel1}s] • ${filterStr}`
+      : `[+${rel0}s .. +${rel1}s]`;
 
     if (flowsController) flowsController.abort();
     flowsController = new AbortController();
@@ -346,7 +391,7 @@ async function boot(): Promise<void> {
         activeWindowTo,
         sort,
         200,
-        "",
+        filterStr,
         flowsController.signal,
       );
       currentFlows = resp.flows;
@@ -359,6 +404,106 @@ async function boot(): Promise<void> {
       statusNote.textContent = `Flows fetch error: ${String(err)}`;
     }
   };
+
+  const renderIncidentList = (): void => {
+    incCountLabel.textContent = `${allIncidents.length} marker${allIncidents.length === 1 ? "" : "s"}`;
+    if (allIncidents.length === 0) {
+      incidentsList.innerHTML = `<div class="panel-sub" style="padding:6px">No incidents detected.</div>`;
+      return;
+    }
+    let html = "";
+    for (let i = 0; i < allIncidents.length; i++) {
+      const inc = allIncidents[i]!;
+      const info = incidentBadgeInfo(inc.kind);
+      const t0 = ((inc.start_ts_us - captureMinUs) / 1_000_000).toFixed(1);
+      const t1 = ((inc.end_ts_us - captureMinUs) / 1_000_000).toFixed(1);
+      const isSel = i === selectedIncidentIdx;
+      html +=
+        `<button type="button" class="inc-item${isSel ? " selected" : ""}" data-inc-idx="${i}">` +
+        `<span><span style="color:${info.color}">${info.icon}</span> <strong>${info.label}</strong> ` +
+        `<span class="badge">${inc.severity.toUpperCase()}</span></span>` +
+        `<span class="panel-sub">+${t0}s..+${t1}s</span>` +
+        `</button>`;
+    }
+    incidentsList.innerHTML = html;
+  };
+
+  const selectIncident = (idx: number, zoom = true): void => {
+    if (idx < 0 || idx >= allIncidents.length) return;
+    selectedIncidentIdx = idx;
+    const inc = allIncidents[idx]!;
+    const info = incidentBadgeInfo(inc.kind);
+    const t0 = ((inc.start_ts_us - captureMinUs) / 1_000_000).toFixed(2);
+    const t1 = ((inc.end_ts_us - captureMinUs) / 1_000_000).toFixed(2);
+
+    incSelectedLabel.textContent = `#${inc.id} ${info.label} (+${t0}s..+${t1}s)`;
+    const offHtml =
+      inc.offenders.length > 0
+        ? inc.offenders
+            .slice(0, 6)
+            .map(
+              (o) =>
+                `<button type="button" class="offender-chip" data-kind="${o.kind}" data-ip="${o.ip}" data-flow-id="${o.flow_id ?? ""}">` +
+                `${o.label} (${o.count.toLocaleString()})</button>`,
+            )
+            .join("")
+        : `<span class="panel-sub">none attributed</span>`;
+
+    incExplain.innerHTML =
+      `<div><strong style="color:${info.color}">${info.icon} ${info.label}</strong> ` +
+      `<span class="badge">${inc.severity.toUpperCase()}</span> ` +
+      `<span class="pill">mode: ${inc.capture_mode}</span></div>` +
+      `<div class="inc-metrics-row">` +
+      `<span>observed peak: <strong>${inc.peak_value.toFixed(1)}</strong></span>` +
+      `<span>threshold: <strong>${inc.threshold_value.toFixed(1)}</strong></span>` +
+      `<span>baseline median: <strong>${inc.baseline_median.toFixed(1)}</strong></span>` +
+      `</div>` +
+      `<div>${inc.summary}</div>` +
+      `<div style="margin-top:4px">Top offenders (click to drill): ${offHtml}</div>` +
+      `<div class="inc-caveat">Note: statistical heuristic marker from header timing/flags only — not definitive attack attribution.</div>`;
+
+    renderIncidentList();
+    if (zoom) {
+      chart.zoomToIncident(inc);
+      selectedFlow = null;
+      void loadTopFlows(inc.start_ts_us, inc.end_ts_us + 1, "bytes");
+    } else {
+      chart.setSelectedIncidentId(inc.id);
+    }
+  };
+
+  incidentsList.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-inc-idx]");
+    if (!btn) return;
+    selectIncident(Number(btn.dataset["incIdx"]), true);
+  });
+
+  incExplain.addEventListener("click", (e) => {
+    const chip = (e.target as HTMLElement).closest<HTMLButtonElement>("button.offender-chip");
+    if (!chip || selectedIncidentIdx < 0) return;
+    const inc = allIncidents[selectedIncidentIdx]!;
+    const kind = chip.dataset["kind"];
+    const ip = chip.dataset["ip"] ?? "";
+    const fidStr = chip.dataset["flowId"] ?? "";
+    selectedFlow = null;
+    if (kind === "flow" && fidStr) {
+      void loadTopFlows(inc.start_ts_us, inc.end_ts_us + 1, "bytes", `flow=${fidStr}`);
+    } else if (ip) {
+      void loadTopFlows(inc.start_ts_us, inc.end_ts_us + 1, "bytes", `ip=${ip}`);
+    }
+  });
+
+  btnIncPrev.addEventListener("click", () => {
+    if (allIncidents.length === 0) return;
+    const nextIdx = selectedIncidentIdx <= 0 ? allIncidents.length - 1 : selectedIncidentIdx - 1;
+    selectIncident(nextIdx, true);
+  });
+
+  btnIncNext.addEventListener("click", () => {
+    if (allIncidents.length === 0) return;
+    const nextIdx = (selectedIncidentIdx + 1) % allIncidents.length;
+    selectIncident(nextIdx, true);
+  });
 
   let debounceTimer: number | null = null;
   const chart = new TimelineChart(
@@ -390,6 +535,12 @@ async function boot(): Promise<void> {
     (brush0, brush1) => {
       selectedFlow = null;
       void loadTopFlows(brush0, brush1, "bytes");
+    },
+    (inc) => {
+      const idx = allIncidents.findIndex((x) => x.id === inc.id);
+      if (idx >= 0) {
+        selectIncident(idx, true);
+      }
     },
   );
 
@@ -426,8 +577,18 @@ async function boot(): Promise<void> {
 
   const pollUntilDone = async (): Promise<void> => {
     for (let attempt = 0; attempt < 60; attempt++) {
-      const [st, range] = await Promise.all([fetchStatus(), fetchRange()]);
+      const [st, range, incResp] = await Promise.all([
+        fetchStatus(),
+        fetchRange(),
+        fetchIncidents(),
+      ]);
       updateHealthBar(st);
+      allIncidents = incResp.incidents;
+      chart.setIncidents(allIncidents);
+      renderIncidentList();
+      if (allIncidents.length > 0 && selectedIncidentIdx < 0) {
+        selectIncident(0, false);
+      }
       if (range.resolutions_us.length > 0) {
         availableRes = range.resolutions_us;
       }

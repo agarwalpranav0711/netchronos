@@ -4,11 +4,16 @@
 //! immutable snapshots via `arc_swap::ArcSwap` so HTTP handlers never contend with
 //! packet ingest or disk writes.
 
+use crate::anonymize::{AnonymizeMode, IpAnonymizer};
 use crate::capture::PcapReader;
+use crate::detect::{CaptureVisibility, DetectEngine, DetectorConfig, IncidentRecord, write_ninc};
 use crate::flow::{FlowSummary, FlowTable};
 use crate::flow_store::{FlowIndex, FlowSegmentWriter};
 use crate::rollup::{Bucket1s, MultiResPyramid, MultiResRollup, write_nagg};
-use crate::store::{BlockBuilder, BlockIndexEntry, SegmentReader, SegmentWriter};
+use crate::store::{
+    BlockBuilder, BlockIndexEntry, FILE_FLAG_IP_ANONYMIZED, SegmentReader, SegmentWriter,
+    WriteOptions,
+};
 use arc_swap::ArcSwap;
 use nc_parse::{LinkType, ParseCounters, ParseOutcome, TcpOpts, parse_packet_full};
 use nc_ring::{DEFAULT_RING_CAPACITY, DEFAULT_SNAPLEN, PacketSlot, channel};
@@ -34,6 +39,9 @@ pub struct PipelineConfig {
     pub store_path: PathBuf,
     pub ring_capacity: usize,
     pub full_policy: FullPolicy,
+    pub anonymize: AnonymizeMode,
+    pub max_disk_bytes: u64,
+    pub max_age_secs: u64,
 }
 
 impl PipelineConfig {
@@ -43,6 +51,9 @@ impl PipelineConfig {
             store_path,
             ring_capacity: DEFAULT_RING_CAPACITY,
             full_policy: FullPolicy::Block,
+            anonymize: AnonymizeMode::Off,
+            max_disk_bytes: 2 * 1024 * 1024 * 1024,
+            max_age_secs: 24 * 3600,
         }
     }
 }
@@ -52,6 +63,8 @@ impl PipelineConfig {
 pub struct StoreSnapshot {
     pub mode: &'static str,
     pub done: bool,
+    pub anonymized: bool,
+    pub anonymize_mode: &'static str,
     pub counters: ParseCounters,
     pub clock_clamped: u64,
     pub ring_full_retries: u64,
@@ -64,11 +77,15 @@ pub struct StoreSnapshot {
     pub flow_evictions: u64,
     pub flows: Vec<FlowSummary>,
     pub flow_index_cell: Arc<OnceLock<FlowIndex>>,
+    pub incidents: Vec<IncidentRecord>,
+    pub detector_mode: CaptureVisibility,
+    pub detector_warmed_up: bool,
     pub max_batch_us: u64,
     pub p99_batch_us: u64,
     pub reader: Option<Arc<SegmentReader>>,
     pub nagg_path: Option<PathBuf>,
     pub nflw_path: Option<PathBuf>,
+    pub ninc_path: Option<PathBuf>,
     pub min_ts_us: Option<u64>,
     pub max_ts_us: Option<u64>,
     pub sealed_before_ts_us: u64,
@@ -88,6 +105,8 @@ impl Default for StoreSnapshot {
         Self {
             mode: "replay",
             done: false,
+            anonymized: false,
+            anonymize_mode: "off",
             counters: ParseCounters::default(),
             clock_clamped: 0,
             ring_full_retries: 0,
@@ -100,11 +119,15 @@ impl Default for StoreSnapshot {
             flow_evictions: 0,
             flows: Vec::new(),
             flow_index_cell: Arc::new(OnceLock::new()),
+            incidents: Vec::new(),
+            detector_mode: CaptureVisibility::Bidirectional,
+            detector_warmed_up: false,
             max_batch_us: 0,
             p99_batch_us: 0,
             reader: None,
             nagg_path: None,
             nflw_path: None,
+            ninc_path: None,
             min_ts_us: None,
             max_ts_us: None,
             sealed_before_ts_us: 0,
@@ -240,6 +263,8 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
     let snap_w = Arc::clone(&snapshot);
     let meta_w = Arc::clone(&prod_meta);
     let store_path = cfg.store_path.clone();
+    let anonymize_mode = cfg.anonymize;
+    let max_disk_bytes = cfg.max_disk_bytes;
 
     let writer_thread = thread::Builder::new()
         .name("nc-writer".into())
@@ -250,6 +275,9 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 builder: BlockBuilder,
                 rollup: MultiResRollup,
                 flow_table: FlowTable,
+                detect: DetectEngine,
+                anonymizer: IpAnonymizer,
+                max_disk_bytes: u64,
                 counters: ParseCounters,
                 min_ts_us: Option<u64>,
                 max_ts_us: Option<u64>,
@@ -273,7 +301,11 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                         &mut tcp_opts,
                     );
                     self.counters.record(&outcome);
-                    if let ParseOutcome::Parsed(meta) = outcome {
+                    if let ParseOutcome::Parsed(mut meta) = outcome {
+                        if self.anonymizer.mode().is_active() {
+                            meta.src_ip = self.anonymizer.anonymize_ipv4(meta.src_ip);
+                            meta.dst_ip = self.anonymizer.anonymize_ipv4(meta.dst_ip);
+                        }
                         self.min_ts_us =
                             Some(self.min_ts_us.map_or(meta.ts_us, |m| m.min(meta.ts_us)));
                         self.max_ts_us =
@@ -287,10 +319,18 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                         }
                         self.rollup
                             .push(&meta, flow.derived_flags, flow.rtt_sample_us);
-                        if self.builder.push(&meta, flow.flow_id, flow.derived_flags)
-                            && let Err(e) = self.writer.flush_block(&mut self.builder)
-                        {
-                            self.writer_err = Some(e.to_string());
+                        self.detect.push_packet(&meta, &flow);
+                        if self.builder.push(&meta, flow.flow_id, flow.derived_flags) {
+                            if self.max_disk_bytes > 0
+                                && self.writer.bytes_on_disk() >= self.max_disk_bytes
+                            {
+                                self.writer_err = Some(format!(
+                                    "segment reached --max-disk-bytes budget ({})",
+                                    self.max_disk_bytes
+                                ));
+                            } else if let Err(e) = self.writer.flush_block(&mut self.builder) {
+                                self.writer_err = Some(e.to_string());
+                            }
                         }
                     }
                     self.since_publish += 1;
@@ -299,16 +339,28 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
 
             let nagg_path = store_path.with_extension("nagg");
             let nflw_path = store_path.with_extension("nflw");
+            let ninc_path = store_path.with_extension("ninc");
 
             let res: Result<(), String> = (|| {
+                let write_opts = WriteOptions {
+                    file_flags: if anonymize_mode.is_active() {
+                        FILE_FLAG_IP_ANONYMIZED
+                    } else {
+                        0
+                    },
+                    ..WriteOptions::default()
+                };
                 let mut state = WriterState {
-                    writer: SegmentWriter::create(&store_path)
+                    writer: SegmentWriter::create_with_options(&store_path, write_opts)
                         .map_err(|e| format!("failed creating {}: {e}", store_path.display()))?,
                     flow_writer: FlowSegmentWriter::create(&nflw_path)
                         .map_err(|e| format!("failed creating {}: {e}", nflw_path.display()))?,
                     builder: BlockBuilder::new(),
                     rollup: MultiResRollup::new(),
                     flow_table: FlowTable::new(),
+                    detect: DetectEngine::new(DetectorConfig::default()),
+                    anonymizer: IpAnonymizer::new_ephemeral(anonymize_mode),
+                    max_disk_bytes,
                     counters: ParseCounters::default(),
                     min_ts_us: None,
                     max_ts_us: None,
@@ -348,6 +400,8 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                         snap_w.store(Arc::new(StoreSnapshot {
                             mode: "replay",
                             done: false,
+                            anonymized: anonymize_mode.is_active(),
+                            anonymize_mode: anonymize_mode.as_str(),
                             counters: state.counters.clone(),
                             clock_clamped: meta_w.clock_clamped.load(Ordering::Relaxed),
                             ring_full_retries: meta_w.ring_full_retries.load(Ordering::Relaxed),
@@ -360,11 +414,15 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                             flow_evictions: state.flow_table.evictions(),
                             flows: Vec::new(),
                             flow_index_cell: Arc::new(OnceLock::new()),
+                            incidents: state.detect.snapshot_incidents(),
+                            detector_mode: state.detect.capture_mode(),
+                            detector_warmed_up: state.detect.warmed_up(),
                             max_batch_us,
                             p99_batch_us: 0,
                             reader: None,
                             nagg_path: Some(nagg_path.clone()),
                             nflw_path: Some(nflw_path.clone()),
+                            ninc_path: Some(ninc_path.clone()),
                             min_ts_us: state.min_ts_us,
                             max_ts_us: state.max_ts_us,
                             sealed_before_ts_us: state
@@ -411,6 +469,11 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 let pyramid = state.rollup.finish();
                 write_nagg(&nagg_path, &pyramid)
                     .map_err(|e| format!("failed writing .nagg: {e}"))?;
+                let detector_mode = state.detect.capture_mode();
+                let detector_warmed_up = state.detect.warmed_up();
+                let incidents = state.detect.finish();
+                write_ninc(&ninc_path, &incidents, detector_mode, detector_warmed_up)
+                    .map_err(|e| format!("failed writing .ninc: {e}"))?;
                 let buckets = pyramid.res_1s.clone();
                 let pyramid = Arc::new(pyramid);
                 let active_flows = state.flow_table.active_flows();
@@ -439,6 +502,8 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 snap_w.store(Arc::new(StoreSnapshot {
                     mode: "replay",
                     done: true,
+                    anonymized: anonymize_mode.is_active(),
+                    anonymize_mode: anonymize_mode.as_str(),
                     counters: state.counters,
                     clock_clamped: meta_w.clock_clamped.load(Ordering::Relaxed),
                     ring_full_retries: meta_w.ring_full_retries.load(Ordering::Relaxed),
@@ -451,11 +516,15 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                     flow_evictions,
                     flows,
                     flow_index_cell,
+                    incidents,
+                    detector_mode,
+                    detector_warmed_up,
                     max_batch_us,
                     p99_batch_us,
                     reader,
                     nagg_path: Some(nagg_path.clone()),
                     nflw_path: Some(nflw_path.clone()),
+                    ninc_path: Some(ninc_path.clone()),
                     min_ts_us: state.min_ts_us,
                     max_ts_us: state.max_ts_us,
                     sealed_before_ts_us,
@@ -505,6 +574,7 @@ mod tests {
             store_path: store_path.clone(),
             ring_capacity: 4, // tiny ring to force FullPolicy::Block retries!
             full_policy: FullPolicy::Block,
+            ..PipelineConfig::for_replay(pcap_path.clone(), store_path.clone())
         })
         .unwrap();
         let snap = handle.wait().unwrap();
@@ -543,6 +613,7 @@ mod tests {
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(store_path.with_extension("nagg"));
         let _ = std::fs::remove_file(store_path.with_extension("nflw"));
+        let _ = std::fs::remove_file(store_path.with_extension("ninc"));
     }
 
     #[test]
@@ -593,6 +664,7 @@ mod tests {
             store_path: store_path.clone(),
             ring_capacity: 512,
             full_policy: FullPolicy::Block,
+            ..PipelineConfig::for_replay(pcap_path.clone(), store_path.clone())
         })
         .unwrap();
         let snap = handle.wait().unwrap();
@@ -614,5 +686,6 @@ mod tests {
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(store_path.with_extension("nagg"));
         let _ = std::fs::remove_file(store_path.with_extension("nflw"));
+        let _ = std::fs::remove_file(store_path.with_extension("ninc"));
     }
 }

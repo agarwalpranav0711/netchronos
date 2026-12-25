@@ -36,6 +36,7 @@ static SEGMENT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct WriteOptions {
     pub enable_encodings: bool,
     pub enable_lz4: bool,
+    pub file_flags: u32,
 }
 
 impl Default for WriteOptions {
@@ -43,9 +44,12 @@ impl Default for WriteOptions {
         Self {
             enable_encodings: true,
             enable_lz4: true,
+            file_flags: 0,
         }
     }
 }
+
+pub use crate::store::format::FLAG_IP_ANONYMIZED as FILE_FLAG_IP_ANONYMIZED;
 
 /// Reusable 65,536-row Structure-of-Arrays block accumulator (zero per-packet heap allocation).
 pub struct BlockBuilder {
@@ -247,7 +251,7 @@ impl SegmentWriter {
         let header = FileHeader {
             segment_id: SEGMENT_ID_SEQ.fetch_add(1, Ordering::Relaxed),
             created_unix_us: 0,
-            file_flags: 0,
+            file_flags: options.file_flags,
         };
         file.write_all(&header.encode())?;
         Ok(Self {

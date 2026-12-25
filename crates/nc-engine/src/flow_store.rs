@@ -423,6 +423,7 @@ fn decode_flow_record(b: &[u8; FLOW_RECORD_LEN]) -> FlowSummary {
         rsts: u16_at(18),
         seen_dirs,
         saw_fin: (flags & flow_flags::SAW_FIN) != 0,
+        handshake_completed: (flags & flow_flags::HAS_IRTT) != 0,
         capture_gap: (flags & flow_flags::CAPTURE_GAP) != 0,
         handshake_retx: (flags & flow_flags::HANDSHAKE_RETX) != 0,
         irtt_us: if irtt_raw == u32::MAX && (flags & flow_flags::HAS_IRTT) == 0 {
@@ -477,6 +478,7 @@ mod tests {
             rsts: 1,
             seen_dirs: 3,
             saw_fin: true,
+            handshake_completed: true,
             capture_gap: false,
             handshake_retx: false,
             irtt_us: Some(4_200),
@@ -543,6 +545,7 @@ mod tests {
                 rsts: 0,
                 seen_dirs: 3,
                 saw_fin: false,
+                handshake_completed: false,
                 capture_gap: false,
                 handshake_retx: false,
                 irtt_us: None,

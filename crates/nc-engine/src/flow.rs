@@ -127,6 +127,7 @@ pub struct FlowOutcome {
     pub class: TcpPacketClass,
     pub derived_flags: u8,
     pub rtt_sample_us: Option<u32>,
+    pub handshake_completed_now: bool,
 }
 
 const DIR_INIT: u8 = 1 << 0;
@@ -216,6 +217,7 @@ pub struct FlowSummary {
     pub srtt_us: Option<f32>,
     pub rttvar_us: f32,
     pub rtt_max_us: u32,
+    pub handshake_completed: bool,
 }
 
 impl FlowSummary {
@@ -245,6 +247,7 @@ impl FlowSummary {
             srtt_us: None,
             rttvar_us: 0.0,
             rtt_max_us: 0,
+            handshake_completed: false,
         }
     }
 
@@ -498,7 +501,33 @@ impl FlowTable {
     pub fn process(&mut self, meta: &PacketMeta, opts: &TcpOpts) -> FlowOutcome {
         let (key, dir) = NormalizedFlowKey::from_meta(meta);
         let idx = self.get_or_insert_slot(key, meta.ts_us);
+        let mut out = self.process_inner(idx, dir, key, meta, opts);
+        if meta.proto == 6 {
+            let slot = &mut self.slots[idx];
+            let syn_dir = usize::from((slot.hot.hot_flags & HOT_SYN_DIR1) != 0);
+            let is_ack = (meta.tcp_flags & TCP_ACK) != 0;
+            let is_rst = (meta.tcp_flags & TCP_RST) != 0;
+            if !slot.cold.handshake_completed
+                && slot.cold.synack_ts_us.is_some()
+                && dir == syn_dir
+                && is_ack
+                && !is_rst
+            {
+                slot.cold.handshake_completed = true;
+                out.handshake_completed_now = true;
+            }
+        }
+        out
+    }
 
+    fn process_inner(
+        &mut self,
+        idx: usize,
+        dir: usize,
+        key: NormalizedFlowKey,
+        meta: &PacketMeta,
+        opts: &TcpOpts,
+    ) -> FlowOutcome {
         // Non-TCP protocols track flow counts/bytes only without TCP state tracking.
         if meta.proto != 6 {
             let slot = &mut self.slots[idx];
@@ -514,6 +543,7 @@ impl FlowTable {
                 class: TcpPacketClass::Normal,
                 derived_flags: 0,
                 rtt_sample_us: None,
+                handshake_completed_now: false,
             };
         }
 
@@ -599,6 +629,7 @@ impl FlowTable {
                     class: TcpPacketClass::Retransmit,
                     derived_flags: derived_flags::RETX,
                     rtt_sample_us: None,
+                    handshake_completed_now: false,
                 };
             }
             cold.syn_ts_us = Some(meta.ts_us);
@@ -618,6 +649,7 @@ impl FlowTable {
                 class: TcpPacketClass::Normal,
                 derived_flags: 0,
                 rtt_sample_us: None,
+                handshake_completed_now: false,
             };
         }
 
@@ -637,6 +669,7 @@ impl FlowTable {
                     class: TcpPacketClass::Retransmit,
                     derived_flags: derived_flags::RETX,
                     rtt_sample_us: None,
+                    handshake_completed_now: false,
                 };
             }
             if let Some(syn_ts) = cold.syn_ts_us
@@ -666,6 +699,7 @@ impl FlowTable {
                 class: TcpPacketClass::Normal,
                 derived_flags: 0,
                 rtt_sample_us: None,
+                handshake_completed_now: false,
             };
         }
 
@@ -707,6 +741,7 @@ impl FlowTable {
                     class: TcpPacketClass::KeepAlive,
                     derived_flags: derived_flags::KEEPALIVE,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
 
@@ -725,6 +760,7 @@ impl FlowTable {
                     class: TcpPacketClass::ZeroWindowProbe,
                     derived_flags: 0,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
         }
@@ -757,6 +793,7 @@ impl FlowTable {
                     class: TcpPacketClass::KeepAliveAck,
                     derived_flags: derived_flags::KEEPALIVE | gap_flag,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
 
@@ -774,6 +811,7 @@ impl FlowTable {
                     class: TcpPacketClass::DupAck,
                     derived_flags: derived_flags::DUP_ACK | gap_flag,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
 
@@ -799,6 +837,7 @@ impl FlowTable {
                 class: TcpPacketClass::Normal,
                 derived_flags: gap_flag,
                 rtt_sample_us,
+                handshake_completed_now: false,
             };
         }
 
@@ -827,6 +866,7 @@ impl FlowTable {
                 class: TcpPacketClass::Normal,
                 derived_flags: 0,
                 rtt_sample_us,
+                handshake_completed_now: false,
             };
         }
 
@@ -844,6 +884,7 @@ impl FlowTable {
                 class: TcpPacketClass::Normal,
                 derived_flags: 0,
                 rtt_sample_us,
+                handshake_completed_now: false,
             };
         }
 
@@ -862,6 +903,7 @@ impl FlowTable {
                     class: TcpPacketClass::Normal,
                     derived_flags: derived_flags::CAPTURE_GAP,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
 
@@ -884,6 +926,7 @@ impl FlowTable {
                     class: TcpPacketClass::SpuriousRetransmit,
                     derived_flags: derived_flags::SPURIOUS,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
 
@@ -905,6 +948,7 @@ impl FlowTable {
                     class: TcpPacketClass::FastRetransmit,
                     derived_flags: derived_flags::FAST_RETX,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
 
@@ -927,6 +971,7 @@ impl FlowTable {
                     class: TcpPacketClass::OutOfOrder,
                     derived_flags: derived_flags::OOO,
                     rtt_sample_us,
+                    handshake_completed_now: false,
                 };
             }
 
@@ -938,6 +983,7 @@ impl FlowTable {
                 class: TcpPacketClass::Retransmit,
                 derived_flags: derived_flags::RETX,
                 rtt_sample_us,
+                handshake_completed_now: false,
             };
         }
 
@@ -964,6 +1010,7 @@ impl FlowTable {
             class: TcpPacketClass::Normal,
             derived_flags: gap_flag,
             rtt_sample_us,
+            handshake_completed_now: false,
         }
     }
 }

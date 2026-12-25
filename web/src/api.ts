@@ -11,9 +11,17 @@ export interface ReasonCounts {
   by_reason: Record<string, number>;
 }
 
+export interface DetectorStatus {
+  warmup_done: boolean;
+  capture_mode: string;
+  incident_count: number;
+}
+
 export interface StatusResponse {
   mode: string;
   done: boolean;
+  anonymized?: boolean;
+  anonymize_mode?: string;
   packets_read: number;
   parsed: number;
   ignored: ReasonCounts;
@@ -28,6 +36,45 @@ export interface StatusResponse {
   active_flows: number;
   flow_evictions: number;
   late_packets: number;
+  detector?: DetectorStatus;
+}
+
+export type IncidentKind =
+  | "syn_flood"
+  | "rst_storm"
+  | "retransmit_spike"
+  | "microburst"
+  | "capture_drop";
+
+export interface IncidentOffenderJson {
+  kind: "ip" | "flow";
+  label: string;
+  ip: string;
+  flow_id: number | null;
+  count: number;
+}
+
+export interface IncidentRecordJson {
+  id: number;
+  kind: IncidentKind;
+  severity: "info" | "warn" | "crit";
+  start_ts_us: number;
+  end_ts_us: number;
+  peak_ts_us: number;
+  peak_value: number;
+  threshold_value: number;
+  baseline_median: number;
+  capture_mode: string;
+  offenders: IncidentOffenderJson[];
+  summary: string;
+}
+
+export interface IncidentsResponse {
+  incidents: IncidentRecordJson[];
+  total_incidents: number;
+  detector_mode: string;
+  warmup_done: boolean;
+  caveat: string;
 }
 
 export interface RangeResponse {
@@ -134,6 +181,22 @@ export async function fetchRange(signal?: AbortSignal): Promise<RangeResponse> {
     throw new Error(`/api/v1/range HTTP ${resp.status}`);
   }
   return (await resp.json()) as RangeResponse;
+}
+
+export async function fetchIncidents(
+  fromUs?: number,
+  toUs?: number,
+  signal?: AbortSignal,
+): Promise<IncidentsResponse> {
+  const params: string[] = [];
+  if (fromUs !== undefined) params.push(`from=${Math.max(0, Math.floor(fromUs))}`);
+  if (toUs !== undefined) params.push(`to=${Math.max(0, Math.ceil(toUs))}`);
+  const q = params.length > 0 ? `?${params.join("&")}` : "";
+  const resp = await fetch(`/api/v1/incidents${q}`, { signal });
+  if (!resp.ok) {
+    throw new Error(`/api/v1/incidents HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as IncidentsResponse;
 }
 
 export async function fetchBuckets(

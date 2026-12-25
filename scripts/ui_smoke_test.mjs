@@ -84,6 +84,25 @@ for (let i = 0; i < 60; i++) {
 }
 await new Promise((r) => setTimeout(r, 250));
 
+// 0) Verify Incident Markers & Explanation Panel populated from /api/v1/incidents
+for (let i = 0; i < 40; i++) {
+  const cnt = Number(await evalJs(`document.querySelectorAll("#incidents-list .inc-item").length`));
+  if (cnt >= 3) break;
+  await new Promise((r) => setTimeout(r, 100));
+}
+const incCount = Number(await evalJs(`document.querySelectorAll("#incidents-list .inc-item").length`));
+assert.ok(incCount >= 3, `Expected >=3 detected incidents on incident_demo, got ${incCount}`);
+const incText = String(await evalJs(`document.getElementById("incidents-list")?.innerText || ""`));
+assert.ok(
+  incText.includes("SYN Flood") && incText.includes("RST Storm") && incText.includes("Microburst"),
+  `Expected SYN Flood, RST Storm, Microburst in incidents list, got: ${incText}`,
+);
+const explainCaveat = String(await evalJs(`document.getElementById("incident-explain")?.innerText || ""`));
+assert.ok(
+  explainCaveat.includes("heuristic marker"),
+  `Expected honest caveat in incident explanation panel, got: ${explainCaveat}`,
+);
+
 const rect = JSON.parse(
   await evalJs(`JSON.stringify((() => {
     const r = document.getElementById("timeline-canvas").getBoundingClientRect();
@@ -204,7 +223,18 @@ const magicCheck = await evalJs(`(async () => {
 })()`);
 assert.ok(magicCheck.ok, `Exported pcap magic invalid: ${JSON.stringify(magicCheck)}`);
 
-// Capture interactive Inspector + Timeline screenshot before synthetic perf bench alters data
+// 4b) Click Next incident + click an offender chip -> zooms and drills offenders
+await evalJs(`document.getElementById("btn-inc-next").click()`);
+await new Promise((r) => setTimeout(r, 250));
+const clickedExplain = String(await evalJs(`document.getElementById("incident-explain")?.innerText || ""`));
+assert.ok(clickedExplain.includes("observed peak:"), `Missing metrics in incident explanation: ${clickedExplain}`);
+const hasOffender = Boolean(await evalJs(`!!document.querySelector("#incident-explain .offender-chip")`));
+if (hasOffender) {
+  await evalJs(`document.querySelector("#incident-explain .offender-chip").click()`);
+  await new Promise((r) => setTimeout(r, 250));
+}
+
+// Capture interactive Inspector + Timeline + Incident screenshot before synthetic perf bench alters data
 const shot = await cdp("Page.captureScreenshot", { format: "png" });
 writeFileSync(outPng, Buffer.from(shot.data, "base64"));
 
@@ -238,6 +268,7 @@ assert.equal(consoleErrors.length, 0, `Unexpected console errors: ${consoleError
 console.log(
   JSON.stringify({
     ok: true,
+    incCount,
     resAtZoom,
     tt20_firstLine: tt20.split("\n")[0],
     tt40_firstLine: tt40.split("\n")[0],

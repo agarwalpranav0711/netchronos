@@ -1,3 +1,4 @@
+import { type IncidentKind, type IncidentRecordJson } from "./api.ts";
 import { tsUsToSafeNumber, type DecodedBuckets } from "./decode.ts";
 
 const PAD_LEFT = 74;
@@ -28,12 +29,39 @@ export interface BrushSelectHandler {
   (fromUs: number, toUs: number): void;
 }
 
+export interface IncidentSelectHandler {
+  (inc: IncidentRecordJson): void;
+}
+
+interface IncidentVisualStyle {
+  color: string;
+  fill: string;
+  tag: string;
+  shape: "tri" | "diamond" | "sq" | "dot" | "cross";
+}
+
+function incidentVisual(kind: IncidentKind): IncidentVisualStyle {
+  switch (kind) {
+    case "syn_flood":
+      return { color: COLOR_AMBER, fill: "rgba(251, 146, 60, 0.14)", tag: "SYN", shape: "tri" };
+    case "rst_storm":
+      return { color: COLOR_ROSE, fill: "rgba(244, 63, 94, 0.14)", tag: "RST", shape: "diamond" };
+    case "retransmit_spike":
+      return { color: COLOR_YELLOW, fill: "rgba(250, 204, 21, 0.14)", tag: "RETX", shape: "sq" };
+    case "microburst":
+      return { color: COLOR_PURPLE, fill: "rgba(232, 121, 249, 0.14)", tag: "BURST", shape: "dot" };
+    case "capture_drop":
+      return { color: COLOR_SKY, fill: "rgba(56, 189, 248, 0.14)", tag: "DROP", shape: "cross" };
+  }
+}
+
 export class TimelineChart {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly tooltip: HTMLElement;
   private readonly onViewportChange: ViewportChangeHandler;
   private readonly onBrushSelect: BrushSelectHandler | null;
+  private readonly onIncidentSelect: IncidentSelectHandler | null;
 
   private cssW = 800;
   private cssH = 400;
@@ -48,6 +76,9 @@ export class TimelineChart {
   private brushEndUs: number | null = null;
 
   private data: DecodedBuckets | null = null;
+  private incidents: IncidentRecordJson[] = [];
+  private selectedIncidentId: number | null = null;
+  private pointerDownX = 0;
   private dataBaseUs = 0;
   private dataResUs = 1_000_000;
   private cachedMaxRate = 1;
@@ -77,6 +108,7 @@ export class TimelineChart {
     tooltip: HTMLElement,
     onViewportChange: ViewportChangeHandler,
     onBrushSelect: BrushSelectHandler | null = null,
+    onIncidentSelect: IncidentSelectHandler | null = null,
   ) {
     const ctx = canvas.getContext("2d");
     if (!ctx) {
@@ -87,6 +119,7 @@ export class TimelineChart {
     this.tooltip = tooltip;
     this.onViewportChange = onViewportChange;
     this.onBrushSelect = onBrushSelect;
+    this.onIncidentSelect = onIncidentSelect;
 
     this.resizeToElement();
     const ro = new ResizeObserver(() => {
@@ -148,6 +181,23 @@ export class TimelineChart {
     this.viewEndUs = Math.min(this.captureMaxUs, this.viewStartUs + span);
     this.onViewportChange(this.viewStartUs, this.viewEndUs, this.plotWidth());
     this.scheduleDraw();
+  }
+
+  setIncidents(incidents: IncidentRecordJson[]): void {
+    this.incidents = incidents;
+    this.scheduleDraw();
+  }
+
+  setSelectedIncidentId(id: number | null): void {
+    this.selectedIncidentId = id;
+    this.scheduleDraw();
+  }
+
+  zoomToIncident(inc: IncidentRecordJson): void {
+    this.selectedIncidentId = inc.id;
+    const rawSpan = Math.max(1_000_000, inc.end_ts_us - inc.start_ts_us);
+    const pad = Math.max(2_000_000, Math.round(rawSpan * 0.6));
+    this.zoomToRange(inc.start_ts_us - pad, inc.end_ts_us + pad);
   }
 
   resetZoom(): void {
@@ -413,7 +463,83 @@ export class TimelineChart {
     drawAnomSeries(this.colRetxY, COLOR_YELLOW);
     ctx.restore();
 
+    this.drawIncidents(plotW, totalInnerH, spanUs);
     this.drawBrushAndCrosshair(plotW, totalInnerH, spanUs);
+  }
+
+  private drawIncidents(plotW: number, totalInnerH: number, spanUs: number): void {
+    const incs = this.incidents;
+    if (incs.length === 0) return;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PAD_LEFT, PAD_TOP, plotW, totalInnerH);
+    ctx.clip();
+
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+
+    for (let i = 0; i < incs.length; i++) {
+      const inc = incs[i]!;
+      if (inc.end_ts_us < this.viewStartUs || inc.start_ts_us > this.viewEndUs) {
+        continue;
+      }
+      const vis = incidentVisual(inc.kind);
+      const x0 = Math.max(PAD_LEFT, PAD_LEFT + ((inc.start_ts_us - this.viewStartUs) / spanUs) * plotW);
+      const x1 = Math.min(PAD_LEFT + plotW, PAD_LEFT + ((inc.end_ts_us - this.viewStartUs) / spanUs) * plotW);
+      const bandW = Math.max(3, x1 - x0);
+      const isSel = inc.id === this.selectedIncidentId;
+
+      ctx.fillStyle = vis.fill;
+      ctx.fillRect(x0, PAD_TOP, bandW, totalInnerH);
+
+      ctx.strokeStyle = vis.color;
+      ctx.lineWidth = isSel ? 2 : 1;
+      ctx.strokeRect(x0, PAD_TOP, bandW, totalInnerH);
+
+      // Marker header badge: shape icon + text label (never color-only)
+      const cx = Math.min(PAD_LEFT + plotW - 46, Math.max(PAD_LEFT + 6, x0 + 6));
+      const cy = PAD_TOP + 10;
+      const boxW = vis.tag.length * 6.5 + 18;
+      ctx.fillStyle = isSel ? "#1e293b" : "#0f172a";
+      ctx.fillRect(cx - 5, cy - 8, boxW, 16);
+      ctx.strokeStyle = vis.color;
+      ctx.lineWidth = isSel ? 1.8 : 1;
+      ctx.strokeRect(cx - 5, cy - 8, boxW, 16);
+
+      ctx.fillStyle = vis.color;
+      ctx.beginPath();
+      if (vis.shape === "tri") {
+        ctx.moveTo(cx + 2, cy - 4);
+        ctx.lineTo(cx + 6, cy + 3);
+        ctx.lineTo(cx - 2, cy + 3);
+        ctx.closePath();
+        ctx.fill();
+      } else if (vis.shape === "diamond") {
+        ctx.moveTo(cx + 2, cy - 4);
+        ctx.lineTo(cx + 6, cy);
+        ctx.lineTo(cx + 2, cy + 4);
+        ctx.lineTo(cx - 2, cy);
+        ctx.closePath();
+        ctx.fill();
+      } else if (vis.shape === "sq") {
+        ctx.fillRect(cx - 2, cy - 3.5, 7, 7);
+      } else if (vis.shape === "dot") {
+        ctx.arc(cx + 2, cy, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.moveTo(cx - 1.5, cy - 3.5);
+        ctx.lineTo(cx + 5.5, cy + 3.5);
+        ctx.moveTo(cx + 5.5, cy - 3.5);
+        ctx.lineTo(cx - 1.5, cy + 3.5);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillText(vis.tag, cx + 9, cy + 0.5);
+    }
+    ctx.restore();
   }
 
   private drawBrushAndCrosshair(plotW: number, totalInnerH: number, spanUs: number): void {
@@ -497,6 +623,7 @@ export class TimelineChart {
       return;
     }
     this.dragging = true;
+    this.pointerDownX = e.clientX;
     this.dragStartX = e.clientX;
     this.dragStartT0 = this.viewStartUs;
     this.dragStartT1 = this.viewEndUs;
@@ -561,6 +688,25 @@ export class TimelineChart {
       if (this.canvas.hasPointerCapture(e.pointerId)) {
         this.canvas.releasePointerCapture(e.pointerId);
       }
+      if (Math.abs(e.clientX - this.pointerDownX) < 4 && this.onIncidentSelect && this.incidents.length > 0) {
+        const clickUs = this.xToTimeUs(e.clientX);
+        const spanUs = Math.max(1, this.viewEndUs - this.viewStartUs);
+        const tolUs = Math.max(500_000, (18 / Math.max(1, this.plotWidth())) * spanUs);
+        let best: IncidentRecordJson | null = null;
+        let bestDist = Infinity;
+        for (const inc of this.incidents) {
+          const hitInside = clickUs >= inc.start_ts_us - tolUs && clickUs <= inc.end_ts_us + tolUs;
+          if (!hitInside) continue;
+          const dist = Math.abs(clickUs - inc.peak_ts_us);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = inc;
+          }
+        }
+        if (best) {
+          this.onIncidentSelect(best);
+        }
+      }
     }
   };
 
@@ -617,8 +763,9 @@ export class TimelineChart {
         `<div>RTT p50/p99: <strong>${p50} / ${p99} us</strong></div>`;
     }
 
-    const left = Math.min(this.cssW - 225, Math.max(8, this.hoverX + 14));
-    const top = Math.min(this.cssH - 185, Math.max(8, this.hoverY - 12));
+    const tipH = this.tooltip.offsetHeight || 135;
+    const left = Math.min(this.cssW - 235, Math.max(8, this.hoverX + 14));
+    const top = Math.min(Math.max(8, this.cssH - tipH - 8), Math.max(8, this.hoverY - 12));
     this.tooltip.style.left = `${left}px`;
     this.tooltip.style.top = `${top}px`;
     this.tooltip.style.display = "block";

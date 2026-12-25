@@ -9,6 +9,10 @@ license.workspace = true
 name = "netchronos"
 path = "src/main.rs"
 
+[features]
+default = []
+live-capture = ["nc-engine/live-capture"]
+
 [dependencies]
 nc-engine = { path = "../nc-engine" }
 nc-parse = { path = "../nc-parse" }

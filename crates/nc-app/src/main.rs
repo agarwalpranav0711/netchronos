@@ -364,6 +364,7 @@ fn run_bench_ablation(paths: &[String]) -> Result<(), String> {
                 WriteOptions {
                     enable_encodings: false,
                     enable_lz4: false,
+                    file_flags: 0,
                 },
             ),
             (
@@ -371,6 +372,7 @@ fn run_bench_ablation(paths: &[String]) -> Result<(), String> {
                 WriteOptions {
                     enable_encodings: true,
                     enable_lz4: false,
+                    file_flags: 0,
                 },
             ),
             (
@@ -378,6 +380,7 @@ fn run_bench_ablation(paths: &[String]) -> Result<(), String> {
                 WriteOptions {
                     enable_encodings: true,
                     enable_lz4: true,
+                    file_flags: 0,
                 },
             ),
         ] {
@@ -597,6 +600,7 @@ fn run_bench_flows_500k() -> Result<(), String> {
             rsts: 0,
             seen_dirs: 3,
             saw_fin: false,
+            handshake_completed: false,
             capture_gap: false,
             handshake_retx: false,
             irtt_us: None,
