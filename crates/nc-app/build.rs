@@ -13,10 +13,18 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", index_path.display());
     println!("cargo:rerun-if-changed={}", app_js_path.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        workspace_root.join(".git/HEAD").display()
-    );
+    let git_dir = workspace_root.join(".git");
+    let head_path = git_dir.join("HEAD");
+    println!("cargo:rerun-if-changed={}", head_path.display());
+    let packed_refs = git_dir.join("packed-refs");
+    if packed_refs.exists() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
+    }
+    if let Ok(head_contents) = fs::read_to_string(&head_path)
+        && let Some(ref_rel) = head_contents.trim().strip_prefix("ref: ")
+    {
+        println!("cargo:rerun-if-changed={}", git_dir.join(ref_rel).display());
+    }
 
     let git_hash = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])

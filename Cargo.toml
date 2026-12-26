@@ -12,7 +12,11 @@ exclude = ["fuzz"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/agarwalpranav0711/netchronos"
+authors = ["Pranav Agarwal <agarwalpranav0711@users.noreply.github.com>"]
+keywords = ["network", "pcap", "observability", "rust", "flight-recorder"]
+categories = ["network-programming", "command-line-utilities"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"

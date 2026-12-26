@@ -6,7 +6,7 @@
 
 ## 1. Architecture (`crates/nc-engine/src/detect.rs`)
 
-Each `1 s` epoch-aligned `WindowTick` runs five zero-allocation stateful detectors (`SynFlood`, `RstStorm`, `RetransmitSpike`, `Microburst`, `CaptureDrop`):
+Each `1 s` epoch-aligned `WindowTick` runs five stateful detectors (`SynFlood`, `RstStorm`, `RetransmitSpike`, `Microburst`, `CaptureDrop`) with **zero per-packet heap allocations in post-warmup steady state** (human summary strings materialize only on incident emit/query):
 
 1. **Robust Rolling Baseline (`RollingRobustStats`):**
    - 60-sample circular stack buffer (`[f64; 60]`), reporting `(median, 1.4826 * MAD)` — immune to up to 50% outliers (replacing mean/EWMA).

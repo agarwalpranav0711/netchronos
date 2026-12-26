@@ -1,0 +1,15 @@
+# Changelog
+
+All notable verified changes to NetChronos are documented here.
+
+## [0.1.0] — Unreleased (`v0.1.0` Release Candidate Prep)
+
+### Added
+- **Zero-dependency lock-free SPSC ring (`nc-ring`):** Split `Producer`/`Consumer` (`Send + !Sync + !Clone`), `#[repr(align(128))]` cache-line padding, Rigtorp cached cursors, `try_write_with`, unwind-safe `drain_batch` & `Drop`, and `256 B` `PacketSlot`. Verified with `loom 0.7`, `Miri` (Stacked + Tree Borrows across 16 seeds), and `100M`-item stress test.
+- **Safe zero-copy header parser (`nc-parse`):** `#![forbid(unsafe_code)]`, bounds-checked `PacketCursor`, Ethernet II + up to 2 VLAN tags + Linux `SLL`/`SLL2` + Loopback `Null` + Raw IPv4, TCP/UDP/cycle-proof DNS QNAME+RCODE decoder (`MAX_JUMPS = 16`, `[u64; 8]` bitmap), `48 B` `#[repr(C)] PacketMeta`, out-of-band `TcpOpts`, and flat `ParseOutcome` counters. Verified against `tshark 3.6.2` golden `.tsv` outputs and differential-fuzzed against `etherparse`.
+- **Flow analysis (`nc-engine::flow`):** Normalized 5-tuple table (`hashbrown` + `ahash`, two-tier eviction capped at `262,144` active flows), RFC 1982 wraparound math, Wireshark-aligned retransmission/OOO/DupAck/keepalive cascade, Karn-filtered SRTT/RTTVAR + TSval/TSecr tracking, and `8/8` scripted `D04` TCP sequences.
+- **Indexed compressed columnar storage (`nc-engine::store`):** `.nchr` v1 PAX blocks (`<= 65,536` rows), 3-stage `crc32c` (preamble, column directory, column chunks), adaptive `Constant`/`Dod128`/`DictBitpack (<=4,096)`/`RLE`/`Bitpack`/`LEB128` + selective `lz4_flex`, `56 B` monotonic-envelope footer, segment rotation & recovery across partial writes, `128 MiB` LRU positional reader (`no mmap`), and late-materialized filter scan verified via 250-query differential testing.
+- **Multi-resolution rollups & incident markers (`nc-engine::rollup`, `nc-engine::detect`):** `2,048 ms` watermark ring building `[1 ms..10 s]` sparse pyramid (`.nagg`) + compact `DDSketch` (`<= 1%` error), flow index (`.nflw`), and five stateful heuristic detectors (`SynFlood`, `RstStorm`, `RetransmitSpike`, `Microburst`, `CaptureDrop`) using 60s Median/`1.4826*MAD`, CUSUM, 5-state Schmitt hysteresis, baseline freeze, and `SpaceSavingTopK (k=16)` (`.ninc`).
+- **Privacy & safety controls (`nc-engine::anonymize`, `scripts/lab/`):** Ephemeral `zeroize`-protected bijective IPv4 `--anonymize off|prefix|unlink` (Crypto-PAn / 8-round Feistel), `--max-disk-bytes` / `--max-age` retention eviction, loopback/veth/RFC 5737 test-net lab safety interlocks, and optional `--features live-capture` (marked `EXPERIMENTAL / UNVERIFIED`).
+- **Local HTTP server & Canvas2D UI (`nc-app`, `web/`):** Loopback-only `axum` server with `Host`/`Origin` CSRF checks, binary `NCB1`/`NCP1` endpoints, synthetic header-only `/api/v1/export.pcap`, embedded UI via `build.rs` (with HTML fallback when `web/dist` isn't built), zero-setup `netchronos demo` generating RFC 5737 synthetic traffic, and vanilla TypeScript + Canvas2D M4-preserving timeline (`10 s` to `1 ms` zoom, brush Top Flows, virtualized Drilldown, incident markers).
+

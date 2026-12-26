@@ -76,14 +76,14 @@ Raw `PacketMeta` in memory is **48.00 B/pkt**; the full 18-column row stored in 
 
 ---
 
-## 4. Week-3 Criterion Microbenches & Hot-Path Zero-Allocation Proof (Day 20)
+## 4. Week-3 Criterion Microbenches & Post-Warmup Steady-State Alloc Proof (Day 20)
 
-All runs execute inside WSL2 `Ubuntu-22.04` on `i5-13420H` (`rustc 1.97.1`, `--bench` / `--release` with `lto = "thin"`, **unpinned threads**, **microsecond-resolution software timestamps**). We never claim "wire speed".
+All runs execute inside WSL2 `Ubuntu-22.04` on `i5-13420H` (`rustc 1.97.1`, `--bench` / `--release` with `lto = "thin"`, **unpinned threads**, **microsecond-resolution software timestamps**). We do not claim line-rate hardware capture.
 
-### Hot-Path Zero-Allocation Proof (`dhat`)
+### Hot-Path Steady-State Allocation Proof (`dhat`)
 - **Command:** `cargo test -p nc-engine --features dhat-heap --test hot_path_zero_alloc -- --nocapture`
-- **Scope:** After 32 warmup packets across 16 active flows, executes **10,000 mixed packets** through `nc_ring::Producer::try_write_with -> Consumer::try_pop -> nc_parse::parse_packet_full -> FlowTable::process -> DetectEngine::push_packet`.
-- **Measured Delta:** **`delta_blocks = 0, delta_bytes = 0`** (`0` heap allocations per packet in steady state).
+- **Scope:** Strictly **post-warmup steady state** — after 32 warmup packets populate 16 active flows, executes **10,000 mixed packets** through `nc_ring::Producer::try_write_with -> Consumer::try_pop -> nc_parse::parse_packet_full -> FlowTable::process -> DetectEngine::push_packet`. (Initial flow-table insertion and writer-side flush/checkpoint allocations occur outside this post-warmup path.)
+- **Measured Delta:** **`delta_blocks = 0, delta_bytes = 0`** (`0` heap allocations per packet in post-warmup steady state).
 
 ### Criterion `0.8` Microbenches (`5 s` warmup, `10 s` measurement, `100` samples)
 - **Command:** `cargo bench -p nc-engine --bench hot_path`
