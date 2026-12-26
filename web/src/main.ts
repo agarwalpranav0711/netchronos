@@ -90,6 +90,15 @@ function updateHealthBar(st: StatusResponse): void {
   pill.textContent = `${st.mode} • ${st.done ? "done" : "ingesting"}`;
   pill.className = st.done ? "pill ok" : "pill";
 
+  const kindPill = byId<HTMLElement>("traffic-kind-pill");
+  if (st.mode === "demo") {
+    kindPill.textContent = "synthetic demo traffic • headers only";
+  } else if (st.mode === "live") {
+    kindPill.textContent = "live capture • headers only";
+  } else {
+    kindPill.textContent = "replay • headers only";
+  }
+
   const anonPill = byId<HTMLElement>("anon-pill");
   if (st.anonymized) {
     anonPill.style.display = "inline-block";
@@ -625,6 +634,10 @@ async function boot(): Promise<void> {
             statusNote.textContent = `Bucket fetch error: ${String(err)}`;
           },
         );
+      }
+      if (st.done && st.parsed === 0) {
+        statusNote.textContent =
+          "No IPv4/TCP/UDP packets decoded (see ignored/truncated/malformed counters above).";
       }
       if (st.done || (st.mode !== "live" && attempt >= 60)) {
         break;

@@ -93,7 +93,15 @@ pub struct RawPcapPacket<'a> {
 impl PcapReader<File> {
     /// Opens a `.pcap` file from disk and parses its 24-byte global header.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CaptureError> {
-        let file = File::open(path)?;
+        let p = path.as_ref();
+        let meta = std::fs::metadata(p)?;
+        if meta.is_dir() {
+            return Err(CaptureError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("'{}' is a directory, expected a .pcap file", p.display()),
+            )));
+        }
+        let file = File::open(p)?;
         Self::from_reader(file)
     }
 }

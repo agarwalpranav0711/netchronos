@@ -17,6 +17,7 @@ use crate::store::{
 use arc_swap::ArcSwap;
 use nc_parse::{LinkType, ParseCounters, ParseOutcome, TcpOpts, parse_packet_full};
 use nc_ring::{DEFAULT_RING_CAPACITY, DEFAULT_SNAPLEN, PacketSlot, channel};
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -192,11 +193,51 @@ struct ProducerMeta {
     ring_drops: AtomicU64,
 }
 
-/// Spawns dedicated `nc-replay` (producer) and `nc-writer` (consumer) OS threads.
+/// Spawns dedicated `nc-replay` (producer) and `nc-writer` (consumer) OS threads from a file path.
 pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, String> {
+    let pcap_path = cfg.pcap_path.clone();
+    spawn_stream_pipeline(
+        move || {
+            PcapReader::open(&pcap_path)
+                .map_err(|e| format!("failed to open {}: {e}", pcap_path.display()))
+        },
+        "replay",
+        cfg,
+    )
+}
+
+/// Spawns the full two-thread pipeline reading an in-memory `.pcap` stream (used by `netchronos demo`).
+pub fn spawn_memory_pcap_pipeline(
+    pcap_bytes: Vec<u8>,
+    mode_label: &'static str,
+    cfg: PipelineConfig,
+) -> Result<PipelineHandle, String> {
+    spawn_stream_pipeline(
+        move || {
+            PcapReader::from_reader(Cursor::new(pcap_bytes))
+                .map_err(|e| format!("failed reading embedded demo stream: {e}"))
+        },
+        mode_label,
+        cfg,
+    )
+}
+
+fn spawn_stream_pipeline<R, F>(
+    open_reader: F,
+    mode_label: &'static str,
+    cfg: PipelineConfig,
+) -> Result<PipelineHandle, String>
+where
+    R: Read + Send + 'static,
+    F: FnOnce() -> Result<PcapReader<R>, String> + Send + 'static,
+{
     let cap = cfg.ring_capacity.max(2);
     let (mut producer, mut consumer) = channel::<PacketSlot>(cap);
-    let snapshot = Arc::new(ArcSwap::from_pointee(StoreSnapshot::default()));
+    let initial = StoreSnapshot {
+        mode: mode_label,
+        ..StoreSnapshot::default()
+    };
+    let snapshot = Arc::new(ArcSwap::from_pointee(initial));
     let prod_meta = Arc::new(ProducerMeta {
         eof: AtomicBool::new(false),
         clock_clamped: AtomicU64::new(0),
@@ -206,22 +247,20 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
 
     let snap_cap = Arc::clone(&snapshot);
     let meta_cap = Arc::clone(&prod_meta);
-    let pcap_path = cfg.pcap_path.clone();
     let full_policy = cfg.full_policy;
 
     let capture_thread = thread::Builder::new()
         .name("nc-replay".into())
         .spawn(move || {
             let res: Result<(), String> = (|| {
-                let mut reader = PcapReader::open(&pcap_path)
-                    .map_err(|e| format!("failed to open {}: {e}", pcap_path.display()))?;
+                let mut reader = open_reader()?;
                 let dlt_u16 = reader.header().network_raw as u16;
                 let mut retries = 0u64;
                 let mut drops = 0u64;
 
                 while let Some(pkt) = reader
                     .next_packet()
-                    .map_err(|e| format!("failed reading {}: {e}", pcap_path.display()))?
+                    .map_err(|e| format!("failed reading pcap packet: {e}"))?
                 {
                     let copy_len = pkt.data.len().min(DEFAULT_SNAPLEN);
                     let mut pushed = false;
@@ -414,7 +453,7 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                             ..MultiResPyramid::default()
                         });
                         snap_w.store(Arc::new(StoreSnapshot {
-                            mode: "replay",
+                            mode: mode_label,
                             done: false,
                             anonymized: anonymize_mode.is_active(),
                             anonymize_mode: anonymize_mode.as_str(),
@@ -519,7 +558,7 @@ pub fn spawn_replay_pipeline(cfg: PipelineConfig) -> Result<PipelineHandle, Stri
                 let sealed_before_ts_us = state.max_ts_us.map_or(0, |t| t.saturating_add(1));
 
                 snap_w.store(Arc::new(StoreSnapshot {
-                    mode: "replay",
+                    mode: mode_label,
                     done: true,
                     anonymized: anonymize_mode.is_active(),
                     anonymize_mode: anonymize_mode.as_str(),

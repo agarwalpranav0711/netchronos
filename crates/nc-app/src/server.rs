@@ -34,6 +34,17 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tower_http::services::{ServeDir, ServeFile};
 
+pub mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
+}
+
+#[derive(Debug, Clone)]
+pub enum UiSource {
+    Embedded,
+    Dir(PathBuf),
+    ApiOnly,
+}
+
 const MAX_CONCURRENT_DISK_QUERIES: usize = 8;
 const DISK_SEM_TIMEOUT_MS: u64 = 500;
 const DEFAULT_PX: u32 = 1_200;
@@ -121,8 +132,18 @@ fn api_error_retryable(
         .into_response()
 }
 
-/// Builds the Axum router with Host/Origin security guards and `/api/v1` endpoints.
+/// Builds the Axum router with Host/Origin security guards, `/api/v1` endpoints, and UI assets.
+#[cfg(test)]
 pub fn build_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
+    let source = match ui_dir {
+        Some(dir) if dir.exists() => UiSource::Dir(dir),
+        _ => UiSource::Embedded,
+    };
+    build_router_with_ui(state, source)
+}
+
+/// Builds the Axum router with an explicit [`UiSource`] (`Embedded`, `Dir`, or `ApiOnly`).
+pub fn build_router_with_ui(state: AppState, ui_source: UiSource) -> Router {
     let mut app = Router::new()
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/range", get(get_range))
@@ -136,13 +157,69 @@ pub fn build_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
         .route("/api/{*rest}", get(api_not_found))
         .with_state(state.clone());
 
-    if let Some(dir) = ui_dir {
-        let index = dir.join("index.html");
-        let service = ServeDir::new(dir).not_found_service(ServeFile::new(index));
-        app = app.fallback_service(service);
+    match ui_source {
+        UiSource::Dir(dir) => {
+            let index = dir.join("index.html");
+            let service = ServeDir::new(dir).not_found_service(ServeFile::new(index));
+            app = app.fallback_service(service);
+        }
+        UiSource::Embedded => {
+            app = app
+                .route("/", get(serve_embedded_index))
+                .route("/index.html", get(serve_embedded_index))
+                .route("/app.js", get(serve_embedded_js))
+                .route("/app.js.map", get(serve_embedded_map))
+                .fallback(get(serve_embedded_index));
+        }
+        UiSource::ApiOnly => {}
     }
 
     app.layer(middleware::from_fn_with_state(state, security_middleware))
+}
+
+async fn serve_embedded_index() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        embedded::INDEX_HTML,
+    )
+        .into_response()
+}
+
+async fn serve_embedded_js() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        embedded::APP_JS,
+    )
+        .into_response()
+}
+
+async fn serve_embedded_map() -> Response {
+    match embedded::APP_JS_MAP {
+        Some(bytes) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn security_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -1823,6 +1900,8 @@ mod tests {
             "/api/v1/incidents?kind=bogus",
             "/api/v1/incidents?limit=2001",
             "/api/v1/incidents?from=200&to=100",
+            "/api/v1/export.pcap?limit=0",
+            "/api/v1/export.pcap?from=200&to=100",
         ] {
             let req = Request::builder()
                 .uri(uri)
@@ -2148,6 +2227,30 @@ mod tests {
             app.oneshot(req_304).await.unwrap().status(),
             StatusCode::NOT_MODIFIED
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_ui_fallback_serves_index_and_js() {
+        let app = build_router(sample_state(true), None);
+        for (uri, ct_sub) in [("/", "text/html"), ("/app.js", "javascript")] {
+            let req = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:7420")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                ct.contains(ct_sub),
+                "unexpected content-type {ct} for {uri}"
+            );
+        }
     }
 
     #[test]

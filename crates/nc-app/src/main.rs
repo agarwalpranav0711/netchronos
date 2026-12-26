@@ -1,16 +1,18 @@
 //! NetChronos CLI and local HTTP server binary (`netchronos`).
 
+mod demo;
 mod ncb1;
 mod ncp1;
 mod pcap_export;
 mod server;
 
-use crate::server::{AppState, build_router};
+use crate::demo::generate_demo_pcap_bytes;
+use crate::server::{AppState, UiSource, build_router_with_ui, embedded};
 use nc_engine::anonymize::AnonymizeMode;
 use nc_engine::capture::PcapReader;
 use nc_engine::flow::FlowTable;
 use nc_engine::live_capture::validate_live_interface;
-use nc_engine::pipeline::{PipelineConfig, spawn_replay_pipeline};
+use nc_engine::pipeline::{PipelineConfig, spawn_memory_pcap_pipeline, spawn_replay_pipeline};
 use nc_engine::store::{BlockBuilder, SegmentReader, SegmentWriter, WriteOptions};
 use nc_parse::{
     IgnoredProto, PacketMeta, ParseCounters, ParseError, ParseOutcome, TcpOpts, TruncatedAt,
@@ -18,37 +20,110 @@ use nc_parse::{
 };
 use serde::Deserialize;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
 
+fn version_string() -> String {
+    let feat = if cfg!(feature = "live-capture") {
+        "+live-capture"
+    } else {
+        ""
+    };
+    format!(
+        "netchronos {} ({} {}{})",
+        env!("CARGO_PKG_VERSION"),
+        env!("NC_GIT_HASH"),
+        env!("NC_BUILD_PROFILE"),
+        feat
+    )
+}
+
+fn print_usage() {
+    println!("{}", version_string());
+    println!("Header-only network flight recorder with columnar storage and timeline UI.\n");
+    println!("USAGE:");
+    println!(
+        "  netchronos demo [--port 7420] [--open | --no-open] [--ui-dir <dir>] [--anonymize off|prefix|unlink]"
+    );
+    println!("  netchronos replay <file.pcap>");
+    println!(
+        "  netchronos serve --pcap <file.pcap> [--port 7420] [--ui-dir <dir|none>] [--store <path.nchr>]"
+    );
+    println!(
+        "                   [--anonymize off|prefix|unlink] [--max-disk-bytes N] [--max-age S]"
+    );
+    println!(
+        "  netchronos record --iface <lo|veth*> [--port 7420] [--ui-dir <dir|none>] [--store <path.nchr>]"
+    );
+    println!(
+        "                    [--anonymize off|prefix|unlink] [--max-disk-bytes N] [--max-age S]"
+    );
+    println!("  netchronos bench-ingest <file.pcap> [--runs 5]");
+    println!("  netchronos bench-check <file.pcap> <truth.json>");
+    println!("  netchronos bench-ablation <file1.pcap> [<file2.pcap> ...]");
+    println!("  netchronos bench-queries <file.pcap>");
+    println!("  netchronos bench-flows-500k");
+    println!("  netchronos --version | -V");
+    println!("  netchronos --help | -h\n");
+    println!("EXAMPLES:");
+    println!("  netchronos demo --no-open");
+    println!("  netchronos replay testdata/synth_tcp_analysis.pcap");
+    println!("  netchronos serve --pcap benchdata/incident_demo.pcap --anonymize prefix");
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("replay") if args.len() == 2 => match run_replay(&args[1]) {
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
+        print_usage();
+        return if args.is_empty() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+    if matches!(args[0].as_str(), "--version" | "-V" | "version") {
+        println!("{}", version_string());
+        return ExitCode::SUCCESS;
+    }
+
+    if args.get(1).is_some_and(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    match args[0].as_str() {
+        "demo" => match parse_demo_args(&args[1..]).and_then(run_demo) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("serve") => match parse_serve_args(&args[1..]).and_then(run_serve) {
+        "replay" if args.len() == 2 => match run_replay(&args[1]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("record") => match parse_record_args(&args[1..]).and_then(run_record) {
+        "serve" => match parse_serve_args(&args[1..]).and_then(run_serve) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("bench-ingest") if args.len() >= 2 => {
+        "record" => match parse_record_args(&args[1..]).and_then(run_record) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "bench-ingest" if args.len() >= 2 => {
             match parse_bench_ingest_args(&args[1..]).and_then(run_bench_ingest) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -57,51 +132,188 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some("bench-check") if args.len() == 3 => match run_bench_check(&args[1], &args[2]) {
+        "bench-check" if args.len() == 3 => match run_bench_check(&args[1], &args[2]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("bench-ablation") if args.len() >= 2 => match run_bench_ablation(&args[1..]) {
+        "bench-ablation" if args.len() >= 2 => match run_bench_ablation(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("bench-queries") if args.len() == 2 => match run_bench_queries(&args[1]) {
+        "bench-queries" if args.len() == 2 => match run_bench_queries(&args[1]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        Some("bench-flows-500k") => match run_bench_flows_500k() {
+        "bench-flows-500k" if args.len() == 1 => match run_bench_flows_500k() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
-        _ => {
-            eprintln!("Usage:");
-            eprintln!("  netchronos replay <file.pcap>");
-            eprintln!(
-                "  netchronos serve --pcap <file.pcap> [--port 7420] [--ui-dir web/dist] [--store <path.nchr>] [--anonymize off|prefix|unlink] [--max-disk-bytes N] [--max-age S]"
-            );
-            eprintln!(
-                "  netchronos record --iface <lo|veth*> [--port 7420] [--ui-dir web/dist] [--store <path.nchr>] [--anonymize off|prefix|unlink] [--max-disk-bytes N] [--max-age S]"
-            );
-            eprintln!("  netchronos bench-ingest <file.pcap> [--runs 5]");
-            eprintln!("  netchronos bench-check <file.pcap> <truth.json>");
-            eprintln!("  netchronos bench-ablation <file1.pcap> [<file2.pcap> ...]");
-            eprintln!("  netchronos bench-queries <file.pcap>");
-            eprintln!("  netchronos bench-flows-500k");
+        other => {
+            eprintln!("error: invalid subcommand or argument count for '{other}'\n");
+            print_usage();
             ExitCode::FAILURE
         }
     }
+}
+
+fn ensure_pcap_readable(path: &Path) -> Result<(), String> {
+    let _ =
+        PcapReader::open(path).map_err(|e| format!("failed opening {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn resolve_ui_source(opt: Option<PathBuf>) -> Result<(UiSource, String), String> {
+    match opt {
+        None => {
+            if embedded::HAS_EMBEDDED_UI {
+                Ok((UiSource::Embedded, "embedded web/dist".to_string()))
+            } else {
+                Ok((
+                    UiSource::Embedded,
+                    "embedded fallback (web/dist not built)".to_string(),
+                ))
+            }
+        }
+        Some(p) if p.as_os_str() == "none" => {
+            Ok((UiSource::ApiOnly, "none (API-only)".to_string()))
+        }
+        Some(dir) => {
+            if !dir.is_dir() {
+                return Err(format!(
+                    "--ui-dir '{}' is not an existing directory",
+                    dir.display()
+                ));
+            }
+            let label = format!("dir: {}", dir.display());
+            Ok((UiSource::Dir(dir), label))
+        }
+    }
+}
+
+struct DemoArgs {
+    port: Option<u16>,
+    open_browser: bool,
+    ui_dir: Option<PathBuf>,
+    anonymize: AnonymizeMode,
+}
+
+fn parse_demo_args(rest: &[String]) -> Result<DemoArgs, String> {
+    let mut port = None;
+    let mut open_browser = false;
+    let mut ui_dir = None;
+    let mut anonymize = AnonymizeMode::Off;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--port" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--port requires a value")?;
+                port = Some(
+                    val.parse::<u16>()
+                        .map_err(|_| format!("invalid port '{val}'"))?,
+                );
+            }
+            "--open" => open_browser = true,
+            "--no-open" => open_browser = false,
+            "--ui-dir" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--ui-dir requires a value")?;
+                ui_dir = Some(PathBuf::from(val));
+            }
+            "--anonymize" => {
+                i += 1;
+                let val = rest.get(i).ok_or("--anonymize requires a value")?;
+                anonymize = AnonymizeMode::parse(val)?;
+            }
+            other => return Err(format!("unknown flag '{other}' for demo")),
+        }
+        i += 1;
+    }
+    Ok(DemoArgs {
+        port,
+        open_browser,
+        ui_dir,
+        anonymize,
+    })
+}
+
+fn try_open_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
+fn run_demo(args: DemoArgs) -> Result<(), String> {
+    let (ui_source, ui_label) = resolve_ui_source(args.ui_dir)?;
+    let store_path =
+        std::env::temp_dir().join(format!("netchronos_demo_{}.nchr", std::process::id()));
+    let mut cfg = PipelineConfig::for_replay(PathBuf::from("<embedded-demo>"), store_path.clone());
+    cfg.anonymize = args.anonymize;
+    let demo_bytes = generate_demo_pcap_bytes();
+    let mut pipeline = spawn_memory_pcap_pipeline(demo_bytes, "demo", cfg)?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed creating tokio runtime: {e}"))?;
+
+    let res = rt.block_on(async {
+        let listener = bind_local_port(args.port).await?;
+        let bound_port = listener
+            .local_addr()
+            .map_err(|e| format!("failed reading local addr: {e}"))?
+            .port();
+        let url = format!("http://127.0.0.1:{bound_port}");
+        println!(
+            "{} | mode=demo (synthetic RFC 5737 traffic)",
+            version_string()
+        );
+        println!("  url:       {url}");
+        println!("  ui:        {ui_label}");
+        println!(
+            "  store:     {} (temp, removed on exit)",
+            store_path.display()
+        );
+        println!("  anonymize: {}", args.anonymize.as_str());
+        println!("Press Ctrl+C to stop.");
+
+        if args.open_browser {
+            try_open_browser(&url);
+        }
+
+        let state = AppState::new(Arc::clone(&pipeline.snapshot), bound_port);
+        let app = build_router_with_ui(state, ui_source);
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .map_err(|e| format!("server failed: {e}"))?;
+        Ok::<(), String>(())
+    });
+
+    let _ = pipeline.wait();
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("nagg"));
+    let _ = std::fs::remove_file(store_path.with_extension("nflw"));
+    let _ = std::fs::remove_file(store_path.with_extension("ninc"));
+    res
 }
 
 struct ServeArgs {
@@ -117,7 +329,7 @@ struct ServeArgs {
 fn parse_serve_args(rest: &[String]) -> Result<ServeArgs, String> {
     let mut pcap: Option<PathBuf> = None;
     let mut port: Option<u16> = None;
-    let mut ui_dir: Option<PathBuf> = Some(PathBuf::from("web/dist"));
+    let mut ui_dir: Option<PathBuf> = None;
     let mut store: Option<PathBuf> = None;
     let mut anonymize = AnonymizeMode::Off;
     let mut max_disk_bytes: u64 = 2 * 1024 * 1024 * 1024;
@@ -142,11 +354,7 @@ fn parse_serve_args(rest: &[String]) -> Result<ServeArgs, String> {
             "--ui-dir" => {
                 i += 1;
                 let val = rest.get(i).ok_or("--ui-dir requires a value")?;
-                ui_dir = if val == "none" {
-                    None
-                } else {
-                    Some(PathBuf::from(val))
-                };
+                ui_dir = Some(PathBuf::from(val));
             }
             "--store" => {
                 i += 1;
@@ -190,6 +398,8 @@ fn parse_serve_args(rest: &[String]) -> Result<ServeArgs, String> {
 }
 
 fn run_serve(args: ServeArgs) -> Result<(), String> {
+    ensure_pcap_readable(&args.pcap)?;
+    let (ui_source, ui_label) = resolve_ui_source(args.ui_dir)?;
     let temp_store = args.store.is_none();
     let store_path = args.store.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("netchronos_serve_{}.nchr", std::process::id()))
@@ -213,20 +423,23 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
             .local_addr()
             .map_err(|e| format!("failed reading local addr: {e}"))?
             .port();
-        let ui_dir = args.ui_dir.filter(|d| d.exists());
         println!(
-            "NetChronos serving {} on http://127.0.0.1:{bound_port} (anonymize={})",
-            args.pcap.display(),
+            "{} | mode=replay | source={}",
+            version_string(),
+            args.pcap.display()
+        );
+        println!("  url:       http://127.0.0.1:{bound_port}");
+        println!("  ui:        {ui_label}");
+        println!("  store:     {}", store_path.display());
+        println!(
+            "  retention: max_disk={} B max_age={} s | anonymize={}",
+            args.max_disk_bytes,
+            args.max_age_secs,
             args.anonymize.as_str()
         );
-        if let Some(dir) = &ui_dir {
-            println!("UI directory: {}", dir.display());
-        } else {
-            println!("UI directory: none (API-only mode)");
-        }
 
         let state = AppState::new(Arc::clone(&pipeline.snapshot), bound_port);
-        let app = build_router(state, ui_dir);
+        let app = build_router_with_ui(state, ui_source);
 
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
@@ -259,7 +472,7 @@ struct RecordArgs {
 fn parse_record_args(rest: &[String]) -> Result<RecordArgs, String> {
     let mut iface: Option<String> = None;
     let mut port: Option<u16> = None;
-    let mut ui_dir: Option<PathBuf> = Some(PathBuf::from("web/dist"));
+    let mut ui_dir: Option<PathBuf> = None;
     let mut store: Option<PathBuf> = None;
     let mut anonymize = AnonymizeMode::Off;
     let mut max_disk_bytes: u64 = 2 * 1024 * 1024 * 1024;
@@ -284,11 +497,7 @@ fn parse_record_args(rest: &[String]) -> Result<RecordArgs, String> {
             "--ui-dir" => {
                 i += 1;
                 let val = rest.get(i).ok_or("--ui-dir requires a value")?;
-                ui_dir = if val == "none" {
-                    None
-                } else {
-                    Some(PathBuf::from(val))
-                };
+                ui_dir = Some(PathBuf::from(val));
             }
             "--store" => {
                 i += 1;
@@ -346,6 +555,7 @@ fn run_record(args: RecordArgs) -> Result<(), String> {
     use nc_engine::live_capture::{LiveConfig, spawn_live_pipeline};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    let (ui_source, ui_label) = resolve_ui_source(args.ui_dir)?;
     let temp_store = args.store.is_none();
     let dir = std::env::temp_dir().join(format!("netchronos_live_{}", std::process::id()));
     let store_path = args.store.unwrap_or_else(|| dir.join("live.nchr"));
@@ -368,14 +578,18 @@ fn run_record(args: RecordArgs) -> Result<(), String> {
             .local_addr()
             .map_err(|e| format!("failed reading local addr: {e}"))?
             .port();
-        let ui_dir = args.ui_dir.filter(|d| d.exists());
+        println!("{} | mode=live | iface={}", version_string(), args.iface);
+        println!("  url:       http://127.0.0.1:{bound_port}");
+        println!("  ui:        {ui_label}");
+        println!("  store:     {}", store_path.display());
         println!(
-            "NetChronos LIVE capture on iface={} -> http://127.0.0.1:{bound_port} (anonymize={})",
-            args.iface,
+            "  retention: max_disk={} B max_age={} s | anonymize={}",
+            args.max_disk_bytes,
+            args.max_age_secs,
             args.anonymize.as_str()
         );
         let state = AppState::new(Arc::clone(&pipeline.snapshot), bound_port);
-        let app = build_router(state, ui_dir);
+        let app = build_router_with_ui(state, ui_source);
 
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
@@ -454,6 +668,7 @@ fn read_smaps_rss_kib() -> (Option<u64>, Option<u64>) {
 }
 
 fn run_bench_ingest(args: BenchIngestArgs) -> Result<(), String> {
+    ensure_pcap_readable(&args.pcap)?;
     let pcap_bytes = std::fs::metadata(&args.pcap)
         .map_err(|e| format!("failed stating {}: {e}", args.pcap.display()))?
         .len();

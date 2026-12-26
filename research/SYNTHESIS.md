@@ -15,7 +15,7 @@ Live NIC / veth (feature: live-capture, pcap 2.5.0 TPACKET_V3)
          │
          ▼  [Capture std::thread — P-core pinned in bench]
    nc-ring (zero-dep SPSC, 16,384 × 256B PacketSlot = 4 MiB,
-            #[repr(align(128))], Rigtorp cached idx, Drop, loom+Miri)
+            #[repr(align(12   8))], Rigtorp cached idx, Drop, loom+Miri)
          │  (drop + count on full; zeroize slot on pop)
          ▼  [Writer std::thread — separate P-core in bench]
    1. nc-parse: LinkType dispatch (Eth/VLAN/SLL/SLL2/Null/Raw) -> 48B PacketMeta
