@@ -33,6 +33,7 @@ fuzz_target!(|data: &[u8]| {
                 rsts: 0,
                 seen_dirs: 3,
                 saw_fin: false,
+                handshake_completed: false,
                 capture_gap: false,
                 handshake_retx: false,
                 irtt_us: None,

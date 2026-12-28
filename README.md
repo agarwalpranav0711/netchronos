@@ -2,10 +2,10 @@
 
 **A single-binary, header-only network flight recorder in Rust with an indexed columnar store (`.nchr`), stateful incident markers, and an interactive `10 s -> 1 ms` Canvas2D timeline UI.**
 
-> **Interactive Browser Triage (Captured via Headless Chromium on `netchronos demo`):**
+> **Interactive Browser Triage (Flight Recorder Strip-Chart UI on `netchronos demo`):**
 >
-> ![NetChronos Canvas2D timeline showing microburst, SYN flood, RST storm, and retransmission spike markers](artifacts/ckpt_n_demo_smoke.png)
-> *(30-second demo MP4/GIF added in the release assets; run `netchronos demo` locally for the live interactive view.)*
+> ![NetChronos Flight Recorder paper strip-chart timeline showing microburst, SYN flood, RST storm, and retransmission markers](artifacts/design/03_incident_selected_1280x720.png)
+> *(28-second demo MP4/GIF added in release assets; run `netchronos demo` locally for the live interactive chart.)*
 
 ---
 
@@ -42,6 +42,16 @@ make release
 ```
 
 *(Building with plain `cargo build --release` without Node still compiles cleanly and serves JSON/binary `/api/v1/*` APIs plus a fallback HTML instruction page, or accepts `--ui-dir web/dist`.)*
+
+**Windows PowerShell (MSVC + Node 22+):**
+
+```powershell
+cd web; npm ci; npm run typecheck; npm test; npm run build; cd ..
+cargo test --workspace
+cargo build --release -p nc-app --bin netchronos
+.\target\release\netchronos.exe demo --no-open
+.\target\release\netchronos.exe replay testdata\synth_tcp_analysis.pcap
+```
 
 ---
 
