@@ -58,3 +58,4 @@ All foreground tokens exceed **4.5:1** text contrast and **3.0:1** graphical str
 - **No glassmorphism, gradients, glow, drop-shadows, or WebFonts:** Keeps bundle small, contrast sharp on screenshots/video compression, and enforces strict zero-network offline execution.
 - **No 2D WebGPU heatmap or global 100k packet table:** Deferred to `PARKING_LOT.md` (`v0.2+`); `v0.1.0` keeps Canvas2D fast (`<= 4 ms` frame budget) and focused on time rewind + single-flow triage.
 - **No new backend API endpoints during P0:** Engine freeze stays intact; UI works exclusively with existing `/status`, `/range`, `/buckets`, `/incidents`, `/flows`, `/packets`, and `/export.pcap`.
+

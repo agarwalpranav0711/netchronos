@@ -79,7 +79,7 @@ await cdp("Page.navigate", { url: serverUrl });
 
 for (let i = 0; i < 60; i++) {
   const pill = await evalJs(`document.getElementById("mode-pill")?.textContent || ""`);
-  if (String(pill).includes("done")) break;
+  if (String(pill).toLowerCase().includes("done")) break;
   await new Promise((r) => setTimeout(r, 150));
 }
 await new Promise((r) => setTimeout(r, 250));
@@ -110,8 +110,13 @@ const rect = JSON.parse(
   })())`),
 );
 
-const plotLeft = rect.left + 74;
-const plotWidth = rect.width - 74 - 18;
+const apiIncCount = Number(
+  await evalJs(`(async () => (await (await fetch("/api/v1/incidents")).json()).incidents.length)()`),
+);
+assert.equal(incCount, apiIncCount, `Event Log rows (${incCount}) must match /api/v1/incidents (${apiIncCount})`);
+
+const plotLeft = rect.left + 76;
+const plotWidth = rect.width - 76 - 18;
 const yMid = Math.round(rect.top + rect.height * 0.40);
 const x20s = Math.round(plotLeft + plotWidth * (20 / 61));
 const x40s = Math.round(plotLeft + plotWidth * (40 / 61));
@@ -149,7 +154,7 @@ for (let step = 0; step < 24; step++) {
 }
 await new Promise((r) => setTimeout(r, 180));
 resAtZoom = String(await evalJs(`document.getElementById("res-pill")?.textContent || ""`));
-assert.ok(resAtZoom.includes("1 ms"), `Expected LOD to reach 1 ms, got: ${resAtZoom}`);
+assert.ok(resAtZoom.includes("PAPER SPEED") && resAtZoom.includes("1 ms"), `Expected PAPER SPEED 1 ms/div, got: ${resAtZoom}`);
 const ttZoomed = String(await evalJs(`document.getElementById("tooltip")?.innerText || ""`));
 
 // 3) Drag-pan at 1 ms zoom and verify view shifts
@@ -238,6 +243,44 @@ if (hasOffender) {
 const shot = await cdp("Page.captureScreenshot", { format: "png" });
 writeFileSync(outPng, Buffer.from(shot.data, "base64"));
 
+// 4c) P0 checks: keyboard controls ([ / ] / + / - / R rewind / ? help / P present / Esc)
+await evalJs(`window.focus()`);
+await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "?", text: "?" });
+await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "?" });
+await new Promise((r) => setTimeout(r, 80));
+assert.ok(await evalJs(`document.getElementById("help-overlay").classList.contains("open")`), "Expected ? to open help overlay");
+await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape" });
+await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape" });
+await new Promise((r) => setTimeout(r, 80));
+const helpOpenAfterEsc = Boolean(
+  await evalJs(`document.getElementById("help-overlay").classList.contains("open")`),
+);
+assert.ok(!helpOpenAfterEsc, "Expected Esc to close help overlay");
+
+// Rewind check: select incident 1, press 'r', wait <= 1.2s, verify playhead landed within 5ms
+await evalJs(`window.__ncTimeline.selectIncidentByIndex(1, false)`);
+await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "r", text: "r" });
+await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "r" });
+await new Promise((r) => setTimeout(r, 1150));
+const rewindDeltaUs = Number(await evalJs(`(async () => {
+  const incs = (await (await fetch("/api/v1/incidents")).json()).incidents;
+  const target = incs[1].start_ts_us;
+  const head = window.__ncTimeline.chart.getPlayheadUs();
+  return Math.abs(head - target);
+})()`));
+assert.ok(rewindDeltaUs <= 5_000, `Rewind landed ${rewindDeltaUs}us from incident start (>5ms tolerance)`);
+
+// Present mode check: press 'p', confirm caption strip visible & health bar hidden, then toggle off
+await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "p", text: "p" });
+await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "p" });
+await new Promise((r) => setTimeout(r, 100));
+assert.ok(await evalJs(`document.body.classList.contains("present-mode")`), "Expected P to enable present mode");
+assert.equal(await evalJs(`getComputedStyle(document.getElementById("health-bar")).display`), "none");
+await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "p", text: "p" });
+await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "p" });
+await new Promise((r) => setTimeout(r, 100));
+assert.ok(!(await evalJs(`document.body.classList.contains("present-mode")`)), "Expected second P to exit present mode");
+
 // 6) Measure 200-frame rAF draw time median & p99 at ~4,000 buckets inside real Chrome rAF
 const perf4k = await evalJs(`(async () => {
   const h = window.__ncTimeline;
@@ -263,6 +306,7 @@ const perf4k = await evalJs(`(async () => {
   };
 })()`);
 
+assert.ok(perf4k.medianMs <= 4.0, `Expected median <= 4.0 ms at 4k buckets, got ${perf4k.medianMs}`);
 assert.equal(consoleErrors.length, 0, `Unexpected console errors: ${consoleErrors.join("; ")}`);
 
 console.log(
@@ -270,6 +314,7 @@ console.log(
     ok: true,
     incCount,
     resAtZoom,
+    rewindDeltaUs,
     tt20_firstLine: tt20.split("\n")[0],
     tt40_firstLine: tt40.split("\n")[0],
     flowCount,

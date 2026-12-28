@@ -1,338 +1,588 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="paper">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="data:," />
-    <title>NetChronos — Network Flight Recorder</title>
+    <title>NetChronos — Flight Recorder for Network Traffic</title>
     <style>
       :root {
-        --bg: #0b0f17;
-        --panel: #111827;
-        --panel-alt: #0f172a;
-        --border: #334155;
-        --text: #f8fafc;
-        --muted: #94a3b8;
-        --sky: #38bdf8;
-        --teal: #2dd4bf;
-        --amber: #fb923c;
-        --rose: #f43f5e;
-        --purple: #e879f9;
-        --yellow: #facc15;
+        --bg: #f2ede2;
+        --paper: #faf7f0;
+        --paper-alt: #e8e1d2;
+        --border: #b8ad98;
+        --border-strong: #4b4e54;
+        --rule: #dcd4c3;
+        --ink: #181a1f;
+        --graphite: #4b4e54;
+        --ink-blue: #162a45;
+        --ink-wash: rgba(22, 42, 69, 0.08);
+        --vermilion: #b82914;
+        --vermilion-wash: rgba(184, 41, 20, 0.10);
+        --ochre: #8f5300;
+        --ochre-wash: rgba(143, 83, 0, 0.12);
+        --teal: #0e5a54;
+        --teal-wash: rgba(14, 90, 84, 0.10);
+        --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+        --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
       }
+
+      html[data-theme="night"] {
+        --bg: #0e0f11;
+        --paper: #141517;
+        --paper-alt: #1b1d21;
+        --border: #3b3f47;
+        --border-strong: #a3a6ad;
+        --rule: #252830;
+        --ink: #ece7db;
+        --graphite: #a3a6ad;
+        --ink-blue: #ece7db;
+        --ink-wash: rgba(236, 231, 219, 0.10);
+        --vermilion: #f2725c;
+        --vermilion-wash: rgba(242, 114, 92, 0.14);
+        --ochre: #e5a93b;
+        --ochre-wash: rgba(229, 169, 59, 0.14);
+        --teal: #63b3b8;
+        --teal-wash: rgba(99, 179, 184, 0.14);
+      }
+
       * {
         box-sizing: border-box;
       }
+
       html,
       body {
         margin: 0;
         padding: 0;
-        height: 100%;
+        min-height: 100%;
         background: var(--bg);
-        color: var(--text);
-        font-family: Inter, system-ui, -apple-system, sans-serif;
+        color: var(--ink);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 1.4;
       }
+
       body {
         display: flex;
         flex-direction: column;
-        padding: 10px 14px;
+        padding: 12px 16px;
         gap: 8px;
       }
+
+      button,
+      .btn-link,
+      .inc-item,
+      .offender-chip,
+      th[data-sort] {
+        font-family: inherit;
+      }
+
+      button:focus-visible,
+      a:focus-visible,
+      canvas:focus-visible {
+        outline: 2px solid var(--ink-blue);
+        outline-offset: 2px;
+      }
+
+      /* Top Instrument Header */
       header {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 8px;
+        gap: 10px 16px;
+        background: var(--paper);
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
         padding: 8px 12px;
       }
-      .title-group {
+
+      .title-block {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .title-row {
         display: flex;
         align-items: center;
         gap: 8px;
         flex-wrap: wrap;
       }
+
       .brand {
         font-weight: 700;
-        font-size: 16px;
-        letter-spacing: 0.02em;
+        font-size: 15px;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        color: var(--ink);
       }
-      .pill {
+
+      .tagline {
+        font-size: 12px;
+        color: var(--graphite);
+      }
+
+      .stamp {
+        font-family: var(--font-mono);
         font-size: 11px;
-        padding: 2px 8px;
-        border-radius: 999px;
+        font-weight: 600;
+        letter-spacing: 0.03em;
+        padding: 2px 6px;
         border: 1px solid var(--border);
-        color: var(--muted);
-        background: var(--panel-alt);
+        border-radius: 2px;
+        background: var(--paper-alt);
+        color: var(--ink);
+        white-space: nowrap;
       }
-      .pill.ok {
+
+      .stamp.ok {
         color: var(--teal);
-        border-color: #115e59;
+        border-color: var(--teal);
+        background: var(--teal-wash);
       }
-      .pill.res {
-        color: var(--sky);
-        border-color: #0369a1;
+
+      .stamp.speed {
+        color: var(--ink-blue);
+        border-color: var(--ink-blue);
       }
+
+      .stamp.warn {
+        color: var(--ochre);
+        border-color: var(--ochre);
+        background: var(--ochre-wash);
+      }
+
+      .timecode-box {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        padding: 4px 10px;
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
+        background: var(--paper-alt);
+        min-width: 172px;
+      }
+
+      .timecode-label {
+        font-family: var(--font-mono);
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        color: var(--graphite);
+        text-transform: uppercase;
+      }
+
+      .timecode-val {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        color: var(--ink);
+        line-height: 1.15;
+      }
+
+      .header-right {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 6px;
+      }
+
       .health-bar {
         display: flex;
         flex-wrap: wrap;
         gap: 12px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-family: var(--font-mono);
         font-variant-numeric: tabular-nums;
-        font-size: 12px;
+        font-size: 11.5px;
       }
+
       .metric-label {
-        color: var(--muted);
-        margin-right: 4px;
+        color: var(--graphite);
+        margin-right: 3px;
       }
+
       .controls {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 8px;
+        gap: 6px;
       }
+
       button,
       .btn-link {
-        background: #1e293b;
-        color: var(--text);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 4px 10px;
-        font-size: 12px;
+        background: var(--paper);
+        color: var(--ink);
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
+        padding: 4px 9px;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        font-weight: 600;
         cursor: pointer;
         text-decoration: none;
         display: inline-flex;
         align-items: center;
+        gap: 4px;
+        white-space: nowrap;
       }
+
       button:hover,
       .btn-link:hover {
-        background: #334155;
+        background: var(--paper-alt);
       }
+
+      button.primary-action {
+        background: var(--ink-blue);
+        color: var(--paper);
+        border-color: var(--ink-blue);
+      }
+
+      button.primary-action:hover {
+        opacity: 0.9;
+      }
+
+      /* Main 70 / 30 Workspace: Chart Paper left, Event Log right */
+      .workspace-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 2.35fr) minmax(320px, 1fr);
+        gap: 8px;
+        align-items: stretch;
+        min-height: 360px;
+      }
+
+      .chart-column {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        min-width: 0;
+      }
+
       .chart-wrap {
         position: relative;
-        flex: 1 1 320px;
-        min-height: 290px;
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 8px;
+        flex: 1 1 360px;
+        min-height: 320px;
+        background: var(--paper);
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
         overflow: hidden;
       }
+
       canvas {
         display: block;
         width: 100%;
         height: 100%;
-        cursor: grab;
+        cursor: crosshair;
         touch-action: none;
       }
+
       canvas:active {
         cursor: grabbing;
       }
+
       .tooltip {
         position: absolute;
         pointer-events: none;
         display: none;
-        background: rgba(11, 15, 23, 0.94);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 8px 10px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        background: var(--paper);
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
+        padding: 6px 9px;
+        font-family: var(--font-mono);
         font-variant-numeric: tabular-nums;
-        font-size: 12px;
-        line-height: 1.45;
-        color: var(--text);
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: var(--ink);
         z-index: 10;
-        min-width: 205px;
+        min-width: 210px;
       }
+
       .legend {
         display: flex;
         flex-wrap: wrap;
-        gap: 14px;
-        font-size: 12px;
-        color: var(--muted);
-        padding: 0 4px;
+        align-items: center;
+        gap: 12px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--graphite);
+        padding: 4px 8px;
+        background: var(--paper);
+        border: 1px solid var(--border);
+        border-radius: 2px;
       }
-      .incidents-grid {
-        display: grid;
-        grid-template-columns: 0.92fr 1.25fr;
-        gap: 10px;
-        min-height: 150px;
-        max-height: 195px;
+
+      .key-mark {
+        display: inline-block;
+        width: 14px;
+        height: 0;
+        vertical-align: middle;
+        margin-right: 5px;
       }
-      .inc-list {
-        overflow-y: auto;
-        padding: 4px;
+
+      .event-column {
         display: flex;
         flex-direction: column;
-        gap: 4px;
-      }
-      .inc-item {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
         gap: 8px;
-        padding: 5px 8px;
-        border-radius: 6px;
-        border: 1px solid #1e293b;
-        background: var(--panel-alt);
-        cursor: pointer;
-        font-size: 11.5px;
-        text-align: left;
+        min-width: 0;
+        max-height: 460px;
       }
-      .inc-item:hover {
-        background: #1e293b;
-      }
-      .inc-item.selected {
-        border-color: var(--sky);
-        background: rgba(56, 189, 248, 0.12);
-      }
-      .inc-explain {
-        padding: 8px 10px;
-        overflow-y: auto;
-        font-size: 11.5px;
-        line-height: 1.42;
-      }
-      .inc-metrics-row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 10px;
-        margin: 4px 0;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-variant-numeric: tabular-nums;
-      }
-      .offender-chip {
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-        padding: 2px 7px;
-        margin: 2px 4px 2px 0;
-        border-radius: 4px;
-        border: 1px solid var(--border);
-        background: #1e293b;
-        color: var(--sky);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 11px;
-        cursor: pointer;
-      }
-      .inc-caveat {
-        margin-top: 4px;
-        font-size: 10.5px;
-        color: var(--muted);
-        font-style: italic;
-      }
-      .swatch {
-        display: inline-block;
-        width: 10px;
-        height: 10px;
-        border-radius: 2px;
-        margin-right: 5px;
-        vertical-align: middle;
-      }
-      .inspector-grid {
-        display: none;
-        grid-template-columns: 1.08fr 1fr;
-        gap: 10px;
-        height: 290px;
-        min-height: 230px;
-      }
-      .inspector-grid.open {
-        display: grid;
-      }
+
       .panel {
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 8px;
+        background: var(--paper);
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
         display: flex;
         flex-direction: column;
         overflow: hidden;
       }
+
       .panel-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
         padding: 6px 10px;
-        border-bottom: 1px solid var(--border);
-        background: var(--panel-alt);
+        border-bottom: 1px solid var(--border-strong);
+        background: var(--paper-alt);
         font-size: 12px;
       }
+
       .panel-title {
-        font-weight: 600;
-        color: var(--text);
+        font-family: var(--font-mono);
+        font-weight: 700;
+        font-size: 11.5px;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--ink);
       }
+
       .panel-sub {
-        color: var(--muted);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        color: var(--graphite);
+        font-family: var(--font-mono);
         font-size: 11px;
       }
+
+      .inc-list-panel {
+        flex: 1 1 54%;
+        min-height: 150px;
+      }
+
+      .inc-explain-panel {
+        flex: 1 1 46%;
+        min-height: 150px;
+      }
+
+      .inc-list {
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .inc-item {
+        display: grid;
+        grid-template-columns: 24px 96px 1fr auto;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        border: none;
+        border-bottom: 1px solid var(--rule);
+        border-radius: 0;
+        background: var(--paper);
+        color: var(--ink);
+        cursor: pointer;
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+        font-size: 11.5px;
+        text-align: left;
+        width: 100%;
+      }
+
+      .inc-item:hover {
+        background: var(--paper-alt);
+      }
+
+      .inc-item.selected {
+        background: var(--ink-wash);
+        border-left: 3px solid var(--ink-blue);
+        padding-left: 7px;
+      }
+
+      .inc-seq {
+        color: var(--graphite);
+        font-weight: 700;
+      }
+
+      .inc-tc {
+        font-weight: 600;
+        color: var(--ink-blue);
+      }
+
+      .inc-sev {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 1px 4px;
+        border: 1px solid var(--border);
+        border-radius: 2px;
+      }
+
+      .inc-sev.crit {
+        color: var(--vermilion);
+        border-color: var(--vermilion);
+        background: var(--vermilion-wash);
+      }
+
+      .inc-sev.warn {
+        color: var(--ochre);
+        border-color: var(--ochre);
+        background: var(--ochre-wash);
+      }
+
+      .inc-sev.info {
+        color: var(--teal);
+        border-color: var(--teal);
+        background: var(--teal-wash);
+      }
+
+      .inc-explain {
+        padding: 8px 10px;
+        overflow-y: auto;
+        font-size: 11.5px;
+        line-height: 1.45;
+      }
+
+      .inc-metrics-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin: 5px 0;
+        padding: 4px 0;
+        border-top: 1px solid var(--rule);
+        border-bottom: 1px solid var(--rule);
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .offender-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 6px;
+        margin: 3px 4px 2px 0;
+        border-radius: 2px;
+        border: 1px solid var(--border-strong);
+        background: var(--paper-alt);
+        color: var(--ink-blue);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        cursor: pointer;
+      }
+
+      .offender-chip:hover {
+        background: var(--ink-wash);
+      }
+
+      .inc-caveat {
+        margin-top: 5px;
+        font-size: 10.5px;
+        color: var(--graphite);
+        font-style: italic;
+      }
+
+      /* Flow Inspector + Packet Drilldown Drawer */
+      .inspector-grid {
+        display: none;
+        grid-template-columns: 1.05fr 1fr;
+        gap: 8px;
+        height: 270px;
+        min-height: 220px;
+      }
+
+      .inspector-grid.open {
+        display: grid;
+      }
+
       .table-scroll {
         flex: 1 1 auto;
         overflow: auto;
       }
+
       table {
         width: 100%;
         border-collapse: collapse;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-family: var(--font-mono);
         font-variant-numeric: tabular-nums;
         font-size: 11px;
       }
+
       th,
       td {
-        padding: 4px 5px;
-        border-bottom: 1px solid #1e293b;
+        padding: 4px 6px;
+        border-bottom: 1px solid var(--rule);
         text-align: left;
         white-space: nowrap;
       }
+
       th {
         position: sticky;
         top: 0;
-        background: var(--panel-alt);
-        color: var(--muted);
+        background: var(--paper-alt);
+        color: var(--graphite);
+        border-bottom: 1px solid var(--border-strong);
         cursor: pointer;
         user-select: none;
         z-index: 2;
       }
+
       th.num,
       td.num {
         text-align: right;
       }
+
       tr.flow-row {
         cursor: pointer;
       }
+
       tr.flow-row:hover {
-        background: #1e293b;
+        background: var(--paper-alt);
       }
+
       tr.flow-row.selected {
-        background: rgba(56, 189, 248, 0.14);
+        background: var(--ink-wash);
       }
+
       .drill-head-row {
         display: grid;
         grid-template-columns: 74px 60px 22px 66px 88px 88px 46px 50px 1fr;
         gap: 4px;
         padding: 4px 6px;
-        background: var(--panel-alt);
-        border-bottom: 1px solid var(--border);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        background: var(--paper-alt);
+        border-bottom: 1px solid var(--border-strong);
+        font-family: var(--font-mono);
         font-size: 10.5px;
-        color: var(--muted);
+        font-weight: 700;
+        color: var(--graphite);
       }
+
       .drill-scroll {
         flex: 1 1 auto;
         overflow-y: auto;
         position: relative;
       }
+
       .drill-spacer {
         position: relative;
         width: 100%;
       }
+
       .drill-viewport {
         position: absolute;
         left: 0;
         right: 0;
         top: 0;
       }
+
       .drill-row {
         height: 28px;
         line-height: 28px;
@@ -340,130 +590,323 @@
         grid-template-columns: 74px 60px 22px 66px 88px 88px 46px 50px 1fr;
         gap: 4px;
         padding: 0 6px;
-        border-bottom: 1px solid #1e293b;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        border-bottom: 1px solid var(--rule);
+        font-family: var(--font-mono);
         font-variant-numeric: tabular-nums;
         font-size: 11px;
         align-items: center;
       }
+
       .badge {
         display: inline-block;
         padding: 0 5px;
-        height: 18px;
-        line-height: 18px;
-        border-radius: 4px;
+        height: 17px;
+        line-height: 15px;
+        border: 1px solid var(--border);
+        border-radius: 2px;
+        font-family: var(--font-mono);
         font-size: 10px;
-        font-weight: 600;
+        font-weight: 700;
         margin-right: 4px;
       }
+
       .b-retx {
-        background: rgba(250, 204, 21, 0.2);
-        color: var(--yellow);
+        background: var(--ochre-wash);
+        color: var(--ochre);
+        border-color: var(--ochre);
       }
+
       .b-ooo {
-        background: rgba(251, 146, 60, 0.2);
-        color: var(--amber);
+        background: var(--vermilion-wash);
+        color: var(--vermilion);
+        border-color: var(--vermilion);
       }
+
       .b-dup {
-        background: rgba(56, 189, 248, 0.2);
-        color: var(--sky);
+        background: var(--ink-wash);
+        color: var(--ink-blue);
+        border-color: var(--ink-blue);
       }
+
       .b-ka {
-        background: rgba(148, 163, 184, 0.2);
-        color: var(--muted);
+        background: var(--paper-alt);
+        color: var(--graphite);
       }
+
       .b-gap {
-        background: rgba(244, 63, 94, 0.25);
-        color: var(--rose);
+        background: var(--vermilion-wash);
+        color: var(--vermilion);
+        border-color: var(--vermilion);
       }
-      @media (max-width: 980px) {
-        .incidents-grid {
+
+      /* Keyboard Shortcut Help Modal */
+      .help-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(24, 26, 31, 0.55);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        z-index: 50;
+        padding: 16px;
+      }
+
+      .help-backdrop.open {
+        display: flex;
+      }
+
+      .help-card {
+        background: var(--paper);
+        border: 2px solid var(--border-strong);
+        border-radius: 2px;
+        width: min(520px, 100%);
+        padding: 14px 16px;
+      }
+
+      .help-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 8px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+
+      .help-table td {
+        padding: 5px 6px;
+        border-bottom: 1px solid var(--rule);
+      }
+
+      kbd {
+        display: inline-block;
+        padding: 1px 5px;
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
+        background: var(--paper-alt);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      /* Present Mode (?present=1 or P key) */
+      .caption-strip {
+        display: none;
+      }
+
+      .present-endcard {
+        display: none;
+      }
+
+      body.present-mode {
+        padding: 10px 12px;
+        gap: 8px;
+        min-height: 100vh;
+      }
+
+      body.present-mode .workspace-grid {
+        flex: 1 1 auto;
+      }
+
+      body.present-mode .health-bar,
+      body.present-mode .tagline,
+      body.present-mode .secondary-ctrl,
+      body.present-mode .legend-hint {
+        display: none !important;
+      }
+
+      body.present-mode .timecode-val {
+        font-size: 28px;
+      }
+
+      body.present-mode .stamp {
+        font-size: 12.5px;
+        padding: 3px 8px;
+      }
+
+      body.present-mode .caption-strip {
+        margin-top: auto;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 14px;
+        background: var(--ink);
+        color: var(--paper);
+        border: 1px solid var(--border-strong);
+        border-radius: 2px;
+        font-family: var(--font-sans);
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: 0.01em;
+      }
+
+      @media (max-width: 1120px) {
+        body.present-mode .workspace-grid {
+          flex: 0 1 auto;
+        }
+        body.present-mode .chart-wrap {
+          min-height: 290px;
+          flex: 0 0 320px;
+        }
+        body.present-mode .inspector-grid.open {
           grid-template-columns: 1fr;
+          height: auto;
+        }
+        body.present-mode .inspector-grid.open .panel {
+          min-height: 170px;
+          max-height: 225px;
+        }
+      }
+
+      body.present-mode .caption-sub {
+        font-family: var(--font-mono);
+        font-size: 13px;
+        font-weight: 600;
+        opacity: 0.85;
+      }
+
+      body.present-mode .present-endcard.open {
+        position: fixed;
+        inset: 0;
+        z-index: 40;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        background: var(--bg);
+        border: 4px solid var(--ink-blue);
+        padding: 24px;
+        text-align: center;
+      }
+
+      .endcard-cmd {
+        font-family: var(--font-mono);
+        font-size: 26px;
+        font-weight: 700;
+        color: var(--ink);
+        padding: 10px 18px;
+        border: 2px solid var(--ink-blue);
+        background: var(--paper);
+      }
+
+      .endcard-sub {
+        font-family: var(--font-mono);
+        font-size: 15px;
+        color: var(--graphite);
+      }
+
+      /* Responsive Narrow & Portrait (820px / 1080x1350) */
+      @media (max-width: 960px) {
+        .workspace-grid {
+          grid-template-columns: 1fr;
+        }
+        .event-column {
           max-height: none;
+        }
+        .header-right {
+          align-items: flex-start;
         }
         .inspector-grid.open {
           grid-template-columns: 1fr;
           height: auto;
         }
         .panel {
-          min-height: 220px;
+          min-height: 200px;
         }
       }
     </style>
   </head>
   <body>
     <header>
-      <div class="title-group">
-        <span class="brand">NetChronos</span>
-        <span id="mode-pill" class="pill">loading</span>
-        <span id="res-pill" class="pill res">resolution: 1 s</span>
-        <span id="anon-pill" class="pill" style="display: none">anonymized</span>
-        <span id="traffic-kind-pill" class="pill" title="Header-only offline pcap replay with synthetic /export.pcap reconstruction"
-          >synthetic replay • headers only</span
-        >
+      <div class="title-block">
+        <div class="title-row">
+          <span class="brand">NetChronos</span>
+          <span id="mode-pill" class="stamp">LOADING</span>
+          <span id="res-pill" class="stamp speed">PAPER SPEED 1 s/div</span>
+          <span id="anon-pill" class="stamp warn" style="display: none">ANONYMIZED</span>
+          <span
+            id="traffic-kind-pill"
+            class="stamp"
+            title="Header-only pipeline with synthetic /export.pcap reconstruction"
+            >REPLAY • HEADERS ONLY</span
+          >
+        </div>
+        <div class="tagline">A flight recorder for network traffic.</div>
       </div>
-      <div class="health-bar" id="health-bar">
-        <span><span class="metric-label">parsed:</span><strong id="m-parsed">-</strong></span>
-        <span><span class="metric-label">ignored:</span><strong id="m-ignored">-</strong></span>
-        <span><span class="metric-label">truncated:</span><strong id="m-truncated">-</strong></span>
-        <span><span class="metric-label">malformed:</span><strong id="m-malformed">-</strong></span>
-        <span><span class="metric-label">ring_retries:</span><strong id="m-retries">-</strong></span>
-        <span><span class="metric-label">flows:</span><strong id="m-flows">-</strong></span>
+
+      <div class="timecode-box" aria-live="polite">
+        <span class="timecode-label">Tape Timecode</span>
+        <span id="timecode-readout" class="timecode-val">T+00:00.000</span>
       </div>
-      <div class="controls">
-        <button id="btn-inspect" type="button">Inspect Window</button>
-        <a id="btn-export" class="btn-link" href="/api/v1/export.pcap" download="netchronos-export.pcap"
-          >Export .pcap</a
-        >
-        <button id="btn-reset" type="button">Reset Zoom</button>
+
+      <div class="header-right">
+        <div class="health-bar" id="health-bar">
+          <span><span class="metric-label">parsed:</span><strong id="m-parsed">-</strong></span>
+          <span><span class="metric-label">ignored:</span><strong id="m-ignored">-</strong></span>
+          <span><span class="metric-label">truncated:</span><strong id="m-truncated">-</strong></span>
+          <span><span class="metric-label">malformed:</span><strong id="m-malformed">-</strong></span>
+          <span><span class="metric-label">ring_retries:</span><strong id="m-retries">-</strong></span>
+          <span><span class="metric-label">flows:</span><strong id="m-flows">-</strong></span>
+        </div>
+        <div class="controls">
+          <button id="btn-rewind" class="primary-action" type="button" title="Rewind playhead to selected incident start [R]">Rewind [R]</button>
+          <button id="btn-inspect" type="button">Inspect</button>
+          <a id="btn-export" class="btn-link" href="/api/v1/export.pcap" download="netchronos-export.pcap">Export .pcap</a>
+          <button id="btn-reset" class="secondary-ctrl" type="button">Reset</button>
+          <button id="btn-theme" class="secondary-ctrl" type="button" title="Toggle paper / night cockpit theme [T]">Night [T]</button>
+          <button id="btn-help" class="secondary-ctrl" type="button" title="Keyboard shortcuts [?]">?</button>
+        </div>
       </div>
     </header>
 
-    <div class="chart-wrap">
-      <canvas id="timeline-canvas"></canvas>
-      <div id="tooltip" class="tooltip"></div>
-    </div>
-
-    <div class="legend">
-      <span><span class="swatch" style="background: var(--sky)"></span>Packets/s (bucket rate)</span>
-      <span><span class="swatch" style="background: var(--purple)"></span>Peak 1 ms rate (whisker)</span>
-      <span><span class="swatch" style="background: var(--amber)"></span>SYN/s</span>
-      <span><span class="swatch" style="background: var(--rose)"></span>RST/s</span>
-      <span><span class="swatch" style="background: var(--yellow)"></span>RETX/s</span>
-      <span id="status-note">Wheel to zoom (down to 1 ms) • Drag to pan • Shift+Drag to brush Top Flows</span>
-    </div>
-
-    <section id="incidents-panel" class="incidents-grid" aria-label="Detected Incident Markers">
-      <div class="panel">
-        <div class="panel-head">
-          <div>
-            <span class="panel-title">Incidents</span>
-            <span id="inc-count-label" class="panel-sub">0 markers</span>
-          </div>
-          <div style="display: flex; gap: 6px; align-items: center">
-            <span id="detector-mode-pill" class="pill">warmup</span>
-            <button id="btn-inc-prev" type="button">Prev</button>
-            <button id="btn-inc-next" type="button">Next</button>
-          </div>
+    <main class="workspace-grid">
+      <div class="chart-column">
+        <div class="chart-wrap">
+          <canvas id="timeline-canvas" tabindex="0" aria-label="Network traffic strip-chart timeline"></canvas>
+          <div id="tooltip" class="tooltip"></div>
         </div>
-        <div id="incidents-list" class="inc-list">
-          <div class="panel-sub" style="padding: 6px">No incidents detected yet.</div>
+        <div class="legend">
+          <span><span class="key-mark" style="border-top: 2.5px solid var(--ink-blue)"></span>Packets/s</span>
+          <span><span class="key-mark" style="border-top: 2px solid var(--teal)"></span>Peak 1 ms whisker</span>
+          <span><span class="key-mark" style="border-top: 2px solid var(--vermilion)"></span>▲ SYN/s</span>
+          <span><span class="key-mark" style="border-top: 2px dashed var(--vermilion)"></span>◆ RST/s</span>
+          <span><span class="key-mark" style="border-top: 2px dotted var(--ochre)"></span>■ RETX/s</span>
+          <span id="status-note" class="legend-hint">Wheel: paper speed • Drag: pan • Shift+Drag: brush Top Flows • ?: shortcuts</span>
         </div>
       </div>
 
-      <div class="panel">
-        <div class="panel-head">
-          <div>
-            <span class="panel-title">Incident Explanation</span>
-            <span id="inc-selected-label" class="panel-sub">Select a timeline marker or incident</span>
+      <aside id="incidents-panel" class="event-column" aria-label="Event Log and Incident Explanation">
+        <div class="panel inc-list-panel">
+          <div class="panel-head">
+            <div>
+              <span class="panel-title">Event Log</span>
+              <span id="inc-count-label" class="panel-sub">0 markers</span>
+            </div>
+            <div style="display: flex; gap: 4px; align-items: center">
+              <span id="detector-mode-pill" class="stamp">warmup</span>
+              <button id="btn-inc-prev" type="button" title="Previous incident [[]">Prev</button>
+              <button id="btn-inc-next" type="button" title="Next incident []]">Next</button>
+            </div>
           </div>
-          <span class="panel-sub">heuristic marker, not attack attribution</span>
+          <div id="incidents-list" class="inc-list">
+            <div class="panel-sub" style="padding: 8px">No incidents detected yet.</div>
+          </div>
         </div>
-        <div id="incident-explain" class="inc-explain">
-          <span class="panel-sub">Click any incident marker on the canvas or in the list to zoom and inspect top offenders.</span>
+
+        <div class="panel inc-explain-panel">
+          <div class="panel-head">
+            <div>
+              <span class="panel-title">Marker Detail</span>
+              <span id="inc-selected-label" class="panel-sub">Select stamp or row</span>
+            </div>
+            <span class="panel-sub">heuristic marker</span>
+          </div>
+          <div id="incident-explain" class="inc-explain">
+            <span class="panel-sub">Select any stamp on the chart or row in the Event Log to inspect thresholds, baseline median, and top offenders.</span>
+          </div>
         </div>
-      </div>
-    </section>
+      </aside>
+    </main>
 
     <section id="inspector-panel" class="inspector-grid" aria-label="Flow Inspector and Packet Drilldown">
       <div class="panel">
@@ -504,12 +947,7 @@
             <span id="drill-flow-label" class="panel-sub">Click a flow row to inspect packets</span>
           </div>
           <div style="display: flex; gap: 6px; align-items: center">
-            <a
-              id="btn-export-flow"
-              class="btn-link"
-              style="display: none"
-              href="#"
-              download="netchronos-flow.pcap"
+            <a id="btn-export-flow" class="btn-link" style="display: none" href="#" download="netchronos-flow.pcap"
               >Export Flow .pcap</a
             >
             <button id="btn-load-more" type="button" style="display: none">Load More</button>
@@ -533,6 +971,38 @@
         </div>
       </div>
     </section>
+
+    <div id="caption-strip" class="caption-strip" aria-live="polite">
+      <span id="caption-text">A flight recorder for network traffic.</span>
+      <span id="caption-sub" class="caption-sub">headers only · microsecond software timestamps</span>
+    </div>
+
+    <div id="present-endcard" class="present-endcard" aria-hidden="true">
+      <div class="endcard-cmd">netchronos demo &mdash; one command, no root.</div>
+      <div class="endcard-sub">Rust &middot; lock-free SPSC ring &middot; loom / Miri / fuzzed &middot; MIT OR Apache-2.0</div>
+    </div>
+
+    <div id="help-overlay" class="help-backdrop" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <div class="help-card">
+        <div style="display: flex; justify-content: space-between; align-items: center">
+          <strong id="help-title" style="font-family: var(--font-mono); text-transform: uppercase">Instrument Controls</strong>
+          <button id="btn-help-close" type="button">Close [Esc]</button>
+        </div>
+        <table class="help-table">
+          <tbody>
+            <tr><td><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></td><td>Pan window backward / forward (15%)</td></tr>
+            <tr><td><kbd>+</kbd> / <kbd>-</kbd> or Wheel</td><td>Adjust paper speed (10 s/div &harr; 1 ms/div)</td></tr>
+            <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Select previous / next incident marker</td></tr>
+            <tr><td><kbd>R</kbd></td><td>Rewind playhead to selected incident start</td></tr>
+            <tr><td><kbd>Shift</kbd> + Drag</td><td>Brush time range to open Top Flows</td></tr>
+            <tr><td><kbd>P</kbd></td><td>Toggle Present Mode (`?present=1`)</td></tr>
+            <tr><td><kbd>T</kbd></td><td>Toggle Paper / Night Cockpit palette</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>Clear selection / close overlay</td></tr>
+            <tr><td><kbd>?</kbd></td><td>Show / hide this shortcut reference</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
 
     <script type="module" src="/app.js"></script>
   </body>
