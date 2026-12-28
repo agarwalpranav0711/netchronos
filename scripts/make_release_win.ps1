@@ -27,7 +27,8 @@ try {
   cargo build --release -p nc-app --bin netchronos
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  $DistDir = Join-Path $Root "target\dist"
+  $TargetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+  $DistDir = Join-Path $TargetBase "dist"
   $StageName = "netchronos-$Version-x86_64-windows-msvc"
   $StageDir = Join-Path $DistDir $StageName
   $ZipPath = Join-Path $DistDir "$StageName.zip"
@@ -36,7 +37,7 @@ try {
   if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
   New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-  Copy-Item (Join-Path $Root "target\release\netchronos.exe") (Join-Path $StageDir "netchronos.exe")
+  Copy-Item (Join-Path $TargetBase "release\netchronos.exe") (Join-Path $StageDir "netchronos.exe")
   Copy-Item (Join-Path $Root "LICENSE-MIT") $StageDir
   Copy-Item (Join-Path $Root "LICENSE-APACHE") $StageDir
   Copy-Item (Join-Path $Root "README.md") $StageDir
