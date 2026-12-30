@@ -176,10 +176,7 @@ pub fn decode_nflw_bytes(raw: &[u8]) -> Result<Vec<FlowSummary>, StoreError> {
     }
 
     let mut out = Vec::with_capacity(count as usize);
-    for chunk in body.chunks_exact(FLOW_RECORD_LEN) {
-        let arr: &[u8; FLOW_RECORD_LEN] = chunk
-            .try_into()
-            .map_err(|_| StoreError::Truncated("flow record chunk"))?;
+    for arr in body.as_chunks::<FLOW_RECORD_LEN>().0 {
         out.push(decode_flow_record(arr));
     }
     Ok(out)

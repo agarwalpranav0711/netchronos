@@ -131,7 +131,7 @@ fn storage_format_doc_matches_encoded_nchr_v1_byte_for_byte() {
         let dir = &blk[64..64 + dir_len];
         assert_eq!(crc32c::crc32c(dir), dir_crc);
 
-        for (expected_col_id, entry) in dir.chunks_exact(24).enumerate() {
+        for (expected_col_id, entry) in dir.as_chunks::<24>().0.iter().enumerate() {
             let col_id = u16::from_le_bytes([entry[0], entry[1]]);
             assert_eq!(col_id as usize, expected_col_id);
             assert!(ColEncoding::from_u8(entry[2]).is_some());

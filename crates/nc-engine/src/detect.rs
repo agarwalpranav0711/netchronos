@@ -363,8 +363,7 @@ impl SpaceSavingTopK {
     }
 
     pub fn merge(&mut self, other: &Self) {
-        for i in 0..other.len {
-            let s = other.slots[i];
+        for &s in other.slots.iter().take(other.len) {
             if s.count > 0 {
                 self.increment(s.key, s.ip_hint, s.count);
             }

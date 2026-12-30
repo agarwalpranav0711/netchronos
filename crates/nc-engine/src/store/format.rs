@@ -447,7 +447,7 @@ impl ColumnDirEntry {
         let mut prev_end = min_payload_off;
         let mut out = Vec::with_capacity(usize::from(preamble.col_count));
 
-        for chunk in dir_bytes.chunks_exact(COL_DIR_ENTRY_LEN) {
+        for chunk in dir_bytes.as_chunks::<COL_DIR_ENTRY_LEN>().0 {
             if chunk[20..24].iter().any(|&b| b != 0) {
                 return Err(StoreError::CorruptLayout(
                     "non-zero dir entry reserved bytes",

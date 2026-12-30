@@ -1243,8 +1243,9 @@ fn try_read_footer(
     let is_monotonic = fbuf[32] != 0;
 
     let mut entries = Vec::with_capacity(block_count);
-    for chunk in
-        fbuf[FOOTER_HEADER_LEN..fbuf.len() - FOOTER_TAIL_LEN].chunks_exact(FOOTER_ENTRY_LEN)
+    for chunk in fbuf[FOOTER_HEADER_LEN..fbuf.len() - FOOTER_TAIL_LEN]
+        .as_chunks::<FOOTER_ENTRY_LEN>()
+        .0
     {
         entries.push(BlockIndexEntry::decode(chunk)?);
     }
@@ -1478,7 +1479,8 @@ pub fn validate_and_decode_nchr_slice(raw: &[u8]) -> Result<usize, StoreError> {
                         );
                         if crc32c::crc32c(&fbuf[..fbuf.len() - FOOTER_TAIL_LEN]) == expected_fcrc {
                             for chunk in fbuf[FOOTER_HEADER_LEN..fbuf.len() - FOOTER_TAIL_LEN]
-                                .chunks_exact(FOOTER_ENTRY_LEN)
+                                .as_chunks::<FOOTER_ENTRY_LEN>()
+                                .0
                             {
                                 let _ = BlockIndexEntry::decode(chunk)?;
                             }

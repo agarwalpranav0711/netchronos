@@ -358,10 +358,8 @@ pub fn decode_ts_u64(src: &[u8], count: usize, enc: ColEncoding) -> Result<Vec<u
                 return Err(CodecError::LengthMismatch);
             }
             let mut out = Vec::with_capacity(count);
-            for c in src.chunks_exact(8) {
-                out.push(u64::from_le_bytes([
-                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-                ]));
+            for &c in src.as_chunks::<8>().0 {
+                out.push(u64::from_le_bytes(c));
             }
             Ok(out)
         }
@@ -519,8 +517,8 @@ pub fn decode_u32(src: &[u8], count: usize, enc: ColEncoding) -> Result<Vec<u32>
                 return Err(CodecError::LengthMismatch);
             }
             let mut out = Vec::with_capacity(count);
-            for c in src.chunks_exact(4) {
-                out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            for &c in src.as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(c));
             }
             Ok(out)
         }
@@ -538,8 +536,8 @@ pub fn decode_u32(src: &[u8], count: usize, enc: ColEncoding) -> Result<Vec<u32>
                 return Err(CodecError::Truncated);
             }
             let mut dict = Vec::with_capacity(k);
-            for c in src[3..dict_end].chunks_exact(4) {
-                dict.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            for &c in src[3..dict_end].as_chunks::<4>().0 {
+                dict.push(u32::from_le_bytes(c));
             }
             let mut indices = Vec::with_capacity(count);
             unpack_bits_u32(&src[dict_end..], count, width, &mut indices)?;
@@ -645,8 +643,8 @@ pub fn decode_u16(src: &[u8], count: usize, enc: ColEncoding) -> Result<Vec<u16>
                 return Err(CodecError::LengthMismatch);
             }
             let mut out = Vec::with_capacity(count);
-            for c in src.chunks_exact(2) {
-                out.push(u16::from_le_bytes([c[0], c[1]]));
+            for &c in src.as_chunks::<2>().0 {
+                out.push(u16::from_le_bytes(c));
             }
             Ok(out)
         }
@@ -664,8 +662,8 @@ pub fn decode_u16(src: &[u8], count: usize, enc: ColEncoding) -> Result<Vec<u16>
                 return Err(CodecError::Truncated);
             }
             let mut dict = Vec::with_capacity(k);
-            for c in src[3..dict_end].chunks_exact(2) {
-                dict.push(u16::from_le_bytes([c[0], c[1]]));
+            for &c in src[3..dict_end].as_chunks::<2>().0 {
+                dict.push(u16::from_le_bytes(c));
             }
             let mut indices = Vec::with_capacity(count);
             unpack_bits_u32(&src[dict_end..], count, width, &mut indices)?;
